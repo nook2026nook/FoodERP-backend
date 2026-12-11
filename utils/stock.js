@@ -37,8 +37,9 @@ async function refundStage(client, batchId, stage) {
  * @param requirements [{item_id, item_name, unit_type, required}] — every item with
  *        required > 0 must be covered by splits summing to it (within TOLERANCE).
  * @param splits [{item_id, lot_id, quantity}]
+ * @param ignoreMismatch the user chose to save splits that don't add up to the requirement
  */
-async function deductStage(client, batchId, stage, requirements, splits) {
+async function deductStage(client, batchId, stage, requirements, splits, ignoreMismatch = false) {
   const required = new Map(requirements.map(r => [r.item_id, r]));
   const sums = new Map();
   for (const s of splits) {
@@ -47,9 +48,11 @@ async function deductStage(client, batchId, stage, requirements, splits) {
   }
   for (const r of requirements) {
     const got = sums.get(r.item_id) || 0;
-    if (Math.abs(got - r.required) > TOLERANCE) {
-      throw httpError(400,
+    if (!ignoreMismatch && Math.abs(got - r.required) > TOLERANCE) {
+      const err = httpError(400,
         `${r.item_name}: lot splits total ${ROUND(got)} ${unitLabel(r.unit_type)} but ${r.required} ${unitLabel(r.unit_type)} is required`);
+      err.errorCode = 'SPLIT_MISMATCH'; // the screen offers "ignore and save"
+      throw err;
     }
   }
 
