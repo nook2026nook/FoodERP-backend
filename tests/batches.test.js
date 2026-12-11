@@ -281,6 +281,16 @@ describe('baking batch', () => {
     });
     expect(res.status).toBe(400);
     expect(res.body.error).toMatch(/Flour/);
+    expect(res.body.code).toBe('SPLIT_MISMATCH');
+  });
+
+  test('the user can ignore the mismatch and save the amounts entered', async () => {
+    const res = await api().post('/api/batches/baking').set(auth(operator)).send({
+      batch_number: 'B-109', recipe_id: ids.recipe, bins_count: 4, ignore_split_mismatch: true,
+      splits: [{ item_id: ids.flour, lot_id: ids.flourLot1, quantity: 0 }]
+    });
+    expect(res.status).toBeLessThan(300);
+    expect(await remaining(ids.flourLot1)).toBe(30); // nothing entered, nothing deducted
   });
 
   test('insufficient lot stock blocks the save and changes nothing (decision 24)', async () => {

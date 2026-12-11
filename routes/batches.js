@@ -34,13 +34,15 @@ const planSchema = z.object({
   bins_count: z.number().positive(),
   scale_basis: z.enum(['batch', 'bin']).optional()
 });
-const bakingSchema = planSchema.extend({ splits: z.array(splitSchema).min(1) });
+const ignoreMismatch = z.boolean().optional(); // save lot splits that don't add up to the requirement
+const bakingSchema = planSchema.extend({ splits: z.array(splitSchema).min(1), ignore_split_mismatch: ignoreMismatch });
 const employeeNamesSchema = z.array(z.string().trim().min(1).max(100)).min(1).max(4);
 const bakingGroupSchema = z.object({
   batch_number: z.string().trim().min(1).max(100),
   original_batch_number: z.string().trim().min(1).max(100).optional(),
   production_date: date,
   baking_employees: employeeNamesSchema,
+  ignore_split_mismatch: ignoreMismatch,
   runs: z.array(z.object({
     id: z.string().uuid().optional(),
     recipe_id: z.string().uuid(),
@@ -65,11 +67,12 @@ const bakingGroupSchema = z.object({
     });
   })
 });
-const packagingSchema = z.object({ ...countsSchema, splits: z.array(splitSchema).default([]) });
+const packagingSchema = z.object({ ...countsSchema, splits: z.array(splitSchema).default([]), ignore_split_mismatch: ignoreMismatch });
 const packagingGroupSchema = z.object({
   batch_number: z.string().trim().min(1).max(100),
   packaging_date: date,
   packaging_employees: employeeNamesSchema,
+  ignore_split_mismatch: ignoreMismatch,
   runs: z.array(z.object({
     batch_id: z.string().uuid(),
     ...countsSchema,
@@ -95,7 +98,7 @@ const PACKAGING_EDITABLE = ['In Production', 'Completed', 'Quality Hold'];
 
 function handleError(e, res, next) {
   if (e instanceof z.ZodError) return res.status(400).json({ error: 'Invalid input', details: e.errors });
-  if (e.status) return res.status(e.status).json({ error: e.message });
+  if (e.status) return res.status(e.status).json({ error: e.message, ...(e.errorCode ? { code: e.errorCode } : {}) });
   if (e.code === '23505') return res.status(409).json({ error: 'That batch number already has a record for this formulation' });
   return next(e);
 }
@@ -296,7 +299,7 @@ async function saveBaking(req, res, next, editBatchId = null) {
         batchId = rows[0].id;
       }
 
-      await deductStage(client, batchId, 'baking', bakingRequirements(recipe, basis, d.bins_count), d.splits);
+      await deductStage(client, batchId, 'baking', bakingRequirements(recipe, basis, d.bins_count), d.splits, d.ignore_split_mismatch);
 
       const counts = before?.packaged_at ? before : {};
       const v = yieldVariance(recipe, basis, d.bins_count, counts);
@@ -381,7 +384,7 @@ router.post('/baking/group', requireEdit('production'), async (req, res, next) =
           batchId = rows[0].id;
         }
 
-        await deductStage(client, batchId, 'baking', bakingRequirements(recipe, basis, binsCount), run.splits);
+        await deductStage(client, batchId, 'baking', bakingRequirements(recipe, basis, binsCount), run.splits, d.ignore_split_mismatch);
         const counts = before?.packaged_at ? before : {};
         const v = yieldVariance(recipe, basis, binsCount, counts);
         const nextStatus = !existing || existing.status === 'Planned' ? 'In Production' : existing.status;
@@ -436,7 +439,7 @@ router.post('/packaging/group', requireEdit('production'), async (req, res, next
         const v = yieldVariance(recipe, batch.scale_basis, batch.bins_count, run);
         await refundStage(client, batch.id, 'packaging');
         await deductStage(client, batch.id, 'packaging',
-          pkg.requirements.filter(requirement => requirement.required > 0), run.splits);
+          pkg.requirements.filter(requirement => requirement.required > 0), run.splits, d.ignore_split_mismatch);
         await client.query(
           `INSERT INTO batch_packaging (batch_id, bags_575g, boxes_575g, bags_312g, boxes_312g, updated_at)
            VALUES ($1,$2,$3,$4,$5,NOW())
@@ -486,7 +489,7 @@ router.put('/:id/packaging', requireEdit('production'), async (req, res, next) =
       const v = yieldVariance(recipe, batch.scale_basis, batch.bins_count, d);
 
       await refundStage(client, batch.id, 'packaging');
-      await deductStage(client, batch.id, 'packaging', pkg.requirements.filter(r => r.required > 0), d.splits);
+      await deductStage(client, batch.id, 'packaging', pkg.requirements.filter(r => r.required > 0), d.splits, d.ignore_split_mismatch);
 
       await client.query(
         `INSERT INTO batch_packaging (batch_id, bags_575g, boxes_575g, bags_312g, boxes_312g, updated_at)
