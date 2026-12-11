@@ -6,6 +6,7 @@ const amazonClient = require('../utils/amazonClient');
 const { syncPurchaseOrders } = require('../utils/amazonSync');
 const shipments = require('../utils/amazonShipments');
 const { labelsHtml } = require('../utils/amazonLabels');
+const asn = require('../utils/amazonAsn');
 const { withTransaction } = require('../db');
 
 const router = express.Router();
@@ -13,7 +14,7 @@ router.use(authenticate, requireMenuAccess('shipping'));
 
 function handleError(e, res, next) {
   if (e instanceof z.ZodError) return res.status(400).json({ error: 'Invalid input', details: e.errors });
-  if (e.status) return res.status(e.status).json({ error: e.message });
+  if (e.status) return res.status(e.status).json({ error: e.message, ...(e.details ? { details: e.details } : {}) });
   if (e.code === '23503') return res.status(400).json({ error: 'Recipe not found' });
   return next(e);
 }
@@ -182,6 +183,9 @@ const settingsSchema = z.object({
   // GS1 company prefix: 7-10 digits; with the extension digit and serial it makes the 18-digit SSCC.
   gs1_company_prefix: z.string().trim().regex(/^\d{7,10}$/, 'The GS1 company prefix is 7 to 10 digits').nullable().optional(),
   sscc_extension_digit: z.number().int().min(0).max(9).optional(),
+  // Amazon party IDs (e.g. vendor code 9ZMS5, warehouse IDs): letters and digits.
+  amazon_ship_from_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
+  amazon_selling_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
   recipes: z.array(z.object({ id: uuid, shelf_life_days: shelfLife.nullable() })).max(500).optional()
 });
 
@@ -243,7 +247,7 @@ router.put('/shipments/:id', requireEdit('shipping'), async (req, res, next) => 
   } catch (e) { handleError(e, res, next); }
 });
 
-// PUT /api/amazon/shipments/:id/cartons { cartons[] }: replace the whole carton plan of a draft.
+// PUT /api/amazon/shipments/:id/cartons { cartons[] }: replace the whole carton plan of a draft; in ready, weights and dimensions only.
 router.put('/shipments/:id/cartons', requireEdit('shipping'), async (req, res, next) => {
   try {
     const id = uuid.parse(req.params.id);
@@ -275,8 +279,34 @@ router.get('/shipments/:id/labels', async (req, res, next) => {
   } catch (e) { handleError(e, res, next); }
 });
 
-// POST /api/amazon/shipments/:id/ready | /draft | /cancel: status moves; stock follows.
-const moves = { ready: shipments.markReady, draft: shipments.backToDraft, cancel: shipments.cancelShipment };
+// GET /api/amazon/shipments/:id/asn-preview: the ASN JSON that would be sent now + what blocks it. No network.
+router.get('/shipments/:id/asn-preview', async (req, res, next) => {
+  try {
+    res.json(await asn.previewAsn(req.db, uuid.parse(req.params.id)));
+  } catch (e) { handleError(e, res, next); }
+});
+
+// POST /api/amazon/shipments/:id/submit-asn (ready) and /check-asn (asn_submitted): talk to Amazon.
+const asnActions = { 'submit-asn': ['AMAZON_ASN_SUBMIT', asn.submitAsn], 'check-asn': ['AMAZON_ASN_CHECK', asn.checkAsnStatus] };
+for (const [path, [action, run]] of Object.entries(asnActions)) {
+  router.post(`/shipments/:id/${path}`, requireEdit('shipping'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id);
+      const saved = await withTransaction(async (client) => {
+        const before = await shipments.loadShipment(client, id);
+        const result = await run(client, id);
+        const after = await shipments.getShipment(client, id);
+        await logAudit(client, req.user.id, action, 'amazon_shipment', id,
+          { status: before.status }, { status: after.status, asn_transaction_id: after.asn_transaction_id, ...result }, req.ip);
+        return { ...after, asn_result: result };
+      });
+      res.json(saved);
+    } catch (e) { handleError(e, res, next); }
+  });
+}
+
+// POST /api/amazon/shipments/:id/ready | /draft | /cancel | /reopen: status moves; stock follows.
+const moves = { ready: shipments.markReady, draft: shipments.backToDraft, cancel: shipments.cancelShipment, reopen: shipments.reopenRejected };
 for (const [action, move] of Object.entries(moves)) {
   router.post(`/shipments/:id/${action}`, requireEdit('shipping'), async (req, res, next) => {
     try {

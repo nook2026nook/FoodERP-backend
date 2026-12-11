@@ -14,6 +14,8 @@ const { nextSscc, ssccSettings, PREFIX_KEY, EXTENSION_KEY } = require('./sscc');
 
 const SHELF_LIFE_KEY = 'amazon_default_shelf_life_days';
 const SHIP_FROM_KEY = 'amazon_ship_from';
+const SHIP_FROM_PARTY_KEY = 'amazon_ship_from_party_id';
+const SELLING_PARTY_KEY = 'amazon_selling_party_id';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // shortcut: one Amazon "each" = one mapped unit (box or bag) and a case holds unit_size eaches; confirm on a real PO.
@@ -29,17 +31,25 @@ function addDays(isoDate, days) {
 }
 
 async function getSettings(db) {
-  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHELF_LIFE_KEY, SHIP_FROM_KEY]]);
+  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHELF_LIFE_KEY, SHIP_FROM_KEY, SHIP_FROM_PARTY_KEY, SELLING_PARTY_KEY]]);
   const v = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  // Vendor codes seen on POs: the selling party used when the setting is empty.
+  const { rows: parties } = await db.query(
+    'SELECT DISTINCT selling_party_id FROM amazon_purchase_orders WHERE selling_party_id IS NOT NULL ORDER BY selling_party_id'
+  );
   return {
     default_shelf_life_days: v[SHELF_LIFE_KEY] ? Number(v[SHELF_LIFE_KEY]) : null,
     ship_from: v[SHIP_FROM_KEY] || null,
-    ...(await ssccSettings(db))
+    ...(await ssccSettings(db)),
+    amazon_ship_from_party_id: v[SHIP_FROM_PARTY_KEY] || null,
+    amazon_selling_party_id: v[SELLING_PARTY_KEY] || null,
+    po_selling_party_ids: parties.map((p) => p.selling_party_id)
   };
 }
 
 async function saveSettings(db, {
-  default_shelf_life_days: days, ship_from: shipFrom, gs1_company_prefix: prefix, sscc_extension_digit: ext, recipes = []
+  default_shelf_life_days: days, ship_from: shipFrom, gs1_company_prefix: prefix, sscc_extension_digit: ext,
+  amazon_ship_from_party_id: shipFromParty, amazon_selling_party_id: sellingParty, recipes = []
 }) {
   const put = (key, value) => db.query(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
@@ -49,6 +59,8 @@ async function saveSettings(db, {
   if (shipFrom !== undefined) await put(SHIP_FROM_KEY, shipFrom || null);
   if (prefix !== undefined) await put(PREFIX_KEY, prefix || null);
   if (ext !== undefined) await put(EXTENSION_KEY, String(ext));
+  if (shipFromParty !== undefined) await put(SHIP_FROM_PARTY_KEY, shipFromParty || null);
+  if (sellingParty !== undefined) await put(SELLING_PARTY_KEY, sellingParty || null);
   for (const r of recipes) {
     const { rowCount } = await db.query('UPDATE recipes SET shelf_life_days = $2, updated_at = NOW() WHERE id = $1', [r.id, r.shelf_life_days]);
     if (!rowCount) throw httpError(400, 'Recipe not found');
@@ -198,10 +210,35 @@ async function checkPlan(client, shipmentId, cartons) {
   return cartons;
 }
 
-/** Replace the carton plan of a draft. */
+const contentsKey = (items) => items.map((l) => `${l.po_item_id}|${l.batch_id}|${l.quantity}`).sort().join(',');
+
+/**
+ * Ready: stock is deducted (and the ASN may be fixed for a resubmit), so only weight and
+ * dimensions may change; the same cartons with the same contents must come back.
+ */
+async function saveMeasurements(client, id, cartons) {
+  const saved = await savedPlan(client, id);
+  const byNumber = new Map(cartons.map((c) => [c.carton_number, c]));
+  const same = saved.length === cartons.length
+    && saved.every((c) => byNumber.has(c.carton_number) && contentsKey(c.items) === contentsKey(byNumber.get(c.carton_number).items));
+  if (!same) {
+    throw httpError(409, 'The shipment is ready: only carton weights and dimensions can change. Move it back to draft to change the contents');
+  }
+  for (const c of saved) {
+    const n = byNumber.get(c.carton_number);
+    await client.query(
+      'UPDATE amazon_cartons SET weight_kg = $2, length_cm = $3, width_cm = $4, height_cm = $5 WHERE id = $1',
+      [c.id, n.weight_kg ?? null, n.length_cm ?? null, n.width_cm ?? null, n.height_cm ?? null]
+    );
+  }
+  await client.query('UPDATE amazon_shipments SET updated_at = NOW() WHERE id = $1', [id]);
+}
+
+/** Replace the carton plan of a draft; in ready, only weights and dimensions. */
 async function saveCartons(client, id, cartons) {
   const s = await loadShipment(client, id, { lock: true });
-  requireStatus(s, ['draft'], 'change cartons');
+  requireStatus(s, ['draft', 'ready'], 'change cartons');
+  if (s.status === 'ready') return saveMeasurements(client, id, cartons);
   await checkPlan(client, id, cartons);
   // A carton that was ready before keeps its SSCC (its label may already be printed).
   const { rows: issued } = await client.query(
@@ -307,16 +344,32 @@ async function releaseErpShipment(client, s) {
   await refreshShipStatus(client, batchIds);
 }
 
+// Once Amazon has an ASN the goods are gone: the stock must not come back.
+function requireNoAsn(s, action) {
+  if (s.asn_transaction_id) {
+    throw httpError(409, `Cannot ${action}: an ASN was already sent to Amazon, so the stock stays shipped. Fix the header or carton weights and resubmit the ASN`);
+  }
+}
+
 async function backToDraft(client, id) {
   const s = await loadShipment(client, id, { lock: true });
   requireStatus(s, ['ready'], 'move the shipment back to draft');
+  requireNoAsn(s, 'move the shipment back to draft');
   await releaseErpShipment(client, s);
   await client.query("UPDATE amazon_shipments SET status = 'draft', shipment_id = NULL, updated_at = NOW() WHERE id = $1", [id]);
+}
+
+/** asn_rejected -> ready: fix and resubmit (as Replace); stock stays deducted. */
+async function reopenRejected(client, id) {
+  const s = await loadShipment(client, id, { lock: true });
+  requireStatus(s, ['asn_rejected'], 'reopen the shipment');
+  await client.query("UPDATE amazon_shipments SET status = 'ready', updated_at = NOW() WHERE id = $1", [id]);
 }
 
 async function cancelShipment(client, id) {
   const s = await loadShipment(client, id, { lock: true });
   requireStatus(s, ['draft', 'ready'], 'cancel the shipment');
+  requireNoAsn(s, 'cancel the shipment');
   await releaseErpShipment(client, s);
   await client.query("UPDATE amazon_shipments SET status = 'cancelled', shipment_id = NULL, updated_at = NOW() WHERE id = $1", [id]);
 }
@@ -325,7 +378,7 @@ async function cancelShipment(client, id) {
 async function getShipment(db, id) {
   const s = await loadShipment(db, id);
   const { rows: pos } = await db.query(
-    `SELECT p.id, p.po_number, p.po_state, p.ship_window_start, p.ship_window_end, p.cancel_deadline
+    `SELECT p.id, p.po_number, p.po_state, p.ship_window_start, p.ship_window_end, p.cancel_deadline, p.selling_party_id
        FROM amazon_shipment_pos sp JOIN amazon_purchase_orders p ON p.id = sp.po_id
       WHERE sp.amazon_shipment_id = $1 ORDER BY p.po_number`, [id]
   );
@@ -379,6 +432,6 @@ async function batchSuggestions(db, id) {
 }
 
 module.exports = {
-  getSettings, saveSettings, createShipment, updateHeader, saveCartons, markReady, backToDraft,
-  cancelShipment, getShipment, batchSuggestions, addDays
+  getSettings, saveSettings, createShipment, updateHeader, saveCartons, markReady, backToDraft, reopenRejected,
+  cancelShipment, getShipment, batchSuggestions, addDays, loadShipment, requireStatus
 };
