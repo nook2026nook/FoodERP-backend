@@ -64,6 +64,7 @@ app.use('/api/inventory', require('./routes/inventory'));
 app.use('/api/recall', require('./routes/recall'));
 app.use('/api/reports', require('./routes/reports'));
 app.use('/api/qbo', require('./routes/qbo'));
+app.use('/api/amazon', require('./routes/amazon'));
 app.use('/api/admin', require('./routes/admin'));
 
 // Serve frontend in production

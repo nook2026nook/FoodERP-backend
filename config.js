@@ -29,6 +29,14 @@ module.exports = {
     syncMode: process.env.QBO_SYNC_MODE || 'push',
     defaultBagPrice: parseFloat(process.env.QBO_DEFAULT_BAG_PRICE || '0') || null
   },
+  // Amazon SP-API (Vendor Central). An LWA access token in x-amz-access-token is enough; no SigV4.
+  amazon: {
+    clientId: process.env.AMZ_LWA_CLIENT_ID,
+    clientSecret: process.env.AMZ_LWA_CLIENT_SECRET,
+    refreshToken: process.env.AMZ_REFRESH_TOKEN,
+    endpoint: process.env.AMZ_SPAPI_ENDPOINT || 'https://sellingpartnerapi-na.amazon.com',
+    retryBaseMs: parseInt(process.env.AMZ_RETRY_BASE_MS || '1000', 10)
+  },
   backupRetentionDays: parseInt(process.env.BACKUP_RETENTION_DAYS || '14', 10),
   menus: [
     'dashboard', 'ingredients_hub', 'receiving', 'recipes', 'production_planning', 'production',
