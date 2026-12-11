@@ -50,7 +50,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await pool.query('TRUNCATE amazon_po_items, amazon_purchase_orders, amazon_item_map, amazon_sync_log');
+  await pool.query('TRUNCATE amazon_po_items, amazon_purchase_orders, amazon_item_map, amazon_sync_log CASCADE');
   amazonClient.resetTokenCache();
   forced = [];
   global.fetch = jest.fn(async (url, init) => fakeAmazon(url, init));
@@ -92,6 +92,20 @@ test('running the sync twice does not duplicate POs or items', async () => {
     'SELECT (SELECT COUNT(*)::int FROM amazon_purchase_orders) AS pos, (SELECT COUNT(*)::int FROM amazon_po_items) AS items'
   );
   expect(n).toEqual({ pos: 2, items: 3 });
+});
+
+test('a re-sync keeps item ids and deletes only the items Amazon no longer sends', async () => {
+  await syncPurchaseOrders(pool, { changedAfter: recent() });
+  const ids = async () => (await pool.query(
+    "SELECT i.item_seq, i.id, i.ordered_qty FROM amazon_po_items i JOIN amazon_purchase_orders p ON p.id = i.po_id WHERE p.po_number = '71OEEW8K' ORDER BY i.item_seq"
+  )).rows;
+  const before = await ids();
+
+  // Amazon now sends 71OEEW8K with item 1 only, quantity changed.
+  forced = [json(200, { payload: { orders: [order('71OEEW8K', 'Acknowledged', [item('1', 'B08D8XSSYS', 'AMZB02', 5)])] } })];
+  await syncPurchaseOrders(pool, { changedAfter: recent() });
+  const after = await ids();
+  expect(after).toEqual([{ item_seq: '1', id: before[0].id, ordered_qty: 5 }]);
 });
 
 test('a mapped SKU gets its recipe, format and unit; unmapped SKUs are reported', async () => {

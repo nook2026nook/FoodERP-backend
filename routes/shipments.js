@@ -28,6 +28,14 @@ const shipmentSchema = z.object({
   })).min(1)
 });
 
+// Amazon shipments follow their carton plan; they change only from the Amazon screen.
+async function rejectAmazonLine(client, lineId) {
+  const { rows: [s] } = await client.query(
+    'SELECT s.source FROM shipment_lines l JOIN shipments s ON s.id = l.shipment_id WHERE l.id = $1', [lineId]
+  );
+  if (s?.source === 'Amazon') throw httpError(409, 'Amazon shipment lines follow their carton plan; change them from the Amazon screen');
+}
+
 function handleError(e, res, next) {
   if (e instanceof z.ZodError) return res.status(400).json({ error: 'Invalid input', details: e.errors });
   if (e.status) return res.status(e.status).json({ error: e.message });
@@ -127,6 +135,7 @@ router.post('/lines/:id/allocate', requireAdmin, async (req, res, next) => {
   try {
     const { batch_id: batchId } = z.object({ batch_id: z.string().uuid().nullable().optional() }).parse(req.body || {});
     const result = await withTransaction(async (client) => {
+      await rejectAmazonLine(client, req.params.id);
       const r = await allocateLine(client, req.params.id, { batchId: batchId || null, userId: req.user.id, method: 'manual' });
       await logAudit(client, req.user.id, 'ALLOCATE', 'shipment_line', req.params.id, null, { batch_id: batchId || null, ...r }, req.ip);
       return r;
@@ -153,6 +162,7 @@ router.put('/lines/:id/batch', requireEdit('shipping'), async (req, res, next) =
         'SELECT * FROM shipment_lines WHERE id = $1 FOR UPDATE', [req.params.id]
       );
       if (!line) throw httpError(404, 'Shipment line not found');
+      await rejectAmazonLine(client, line.id);
       const { rows: [batch] } = await client.query(
         `SELECT b.id, b.batch_number, b.recipe_id, r.name AS recipe_name
            FROM production_batches b JOIN recipes r ON r.id = b.recipe_id WHERE b.id = $1`, [d.batch_id]
@@ -205,6 +215,7 @@ router.put('/lines/:id/batch', requireEdit('shipping'), async (req, res, next) =
 router.post('/lines/:id/release', requireAdmin, async (req, res, next) => {
   try {
     const removed = await withTransaction(async (client) => {
+      await rejectAmazonLine(client, req.params.id);
       const n = await releaseLine(client, req.params.id);
       await logAudit(client, req.user.id, 'RELEASE_ALLOCATION', 'shipment_line', req.params.id, null, { removed: n }, req.ip);
       return n;
@@ -221,7 +232,9 @@ router.delete('/:id', requireEdit('shipping'), async (req, res, next) => {
       const [before] = await listShipments(client, { id: req.params.id });
       if (!before) throw httpError(404, 'Shipment not found');
       if (before.source !== 'Manual') {
-        throw httpError(409, 'QuickBooks shipments are removed by voiding the invoice in QuickBooks');
+        throw httpError(409, before.source === 'Amazon'
+          ? 'Amazon shipments are reversed from the Amazon screen (back to draft, or cancel)'
+          : 'QuickBooks shipments are removed by voiding the invoice in QuickBooks');
       }
       const batchIds = before.lines.flatMap(l => l.allocations.map(a => a.batch_id));
       await lockBatches(client, batchIds);

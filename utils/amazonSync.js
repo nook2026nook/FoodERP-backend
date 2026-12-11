@@ -3,7 +3,8 @@
  * amazon_purchase_orders / amazon_po_items.
  * - Window: changedAfter (default: start of the last successful sync, else 30 days ago) to now,
  *   split into 7-day slices because the API refuses longer date ranges.
- * - Each PO is upserted and its items replaced in one transaction.
+ * - Each PO and its items are upserted in one transaction (item ids stay stable);
+ *   items Amazon stopped sending are deleted unless a carton already holds them.
  * - Items map to recipe + format + bag/box through amazon_item_map (by vendor SKU);
  *   unmapped SKUs are reported, never guessed.
  */
@@ -56,15 +57,26 @@ async function saveOrder(order, unmapped) {
     );
     const mapBySku = new Map(maps.map((m) => [m.vendor_sku, m]));
 
-    await client.query('DELETE FROM amazon_po_items WHERE po_id = $1', [po.id]);
+    // Items Amazon no longer sends go, unless a carton already holds them (the FK keeps those).
+    await client.query(
+      `DELETE FROM amazon_po_items i WHERE i.po_id = $1 AND NOT (i.item_seq = ANY($2::text[]))
+          AND NOT EXISTS (SELECT 1 FROM amazon_carton_items c WHERE c.po_item_id = i.id)`,
+      [po.id, items.map((i) => String(i.itemSequenceNumber))]
+    );
     for (const item of items) {
       const sku = item.vendorProductIdentifier || null;
       const map = sku ? mapBySku.get(sku) : null;
       if (!map) unmapped.add(sku || `ASIN ${item.amazonProductIdentifier}`);
+      // Upsert keeps amazon_po_items.id stable, so cartons can reference it.
       await client.query(
         `INSERT INTO amazon_po_items (po_id, item_seq, asin, vendor_sku, ordered_qty, ordered_unit, ordered_unit_size,
            net_cost, currency, recipe_id, format, unit_type, raw)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT (po_id, item_seq) DO UPDATE SET
+           asin = EXCLUDED.asin, vendor_sku = EXCLUDED.vendor_sku, ordered_qty = EXCLUDED.ordered_qty,
+           ordered_unit = EXCLUDED.ordered_unit, ordered_unit_size = EXCLUDED.ordered_unit_size,
+           net_cost = EXCLUDED.net_cost, currency = EXCLUDED.currency, recipe_id = EXCLUDED.recipe_id,
+           format = EXCLUDED.format, unit_type = EXCLUDED.unit_type, raw = EXCLUDED.raw`,
         [po.id, item.itemSequenceNumber, item.amazonProductIdentifier || null, sku,
           item.orderedQuantity?.amount ?? null, item.orderedQuantity?.unitOfMeasure || null,
           item.orderedQuantity?.unitSize ?? null,

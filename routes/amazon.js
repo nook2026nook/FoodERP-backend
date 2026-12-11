@@ -4,6 +4,8 @@ const { authenticate, requireAdmin, requireMenuAccess, requireEdit } = require('
 const { logAudit } = require('../utils/audit');
 const amazonClient = require('../utils/amazonClient');
 const { syncPurchaseOrders } = require('../utils/amazonSync');
+const shipments = require('../utils/amazonShipments');
+const { withTransaction } = require('../db');
 
 const router = express.Router();
 router.use(authenticate, requireMenuAccess('shipping'));
@@ -138,6 +140,165 @@ router.put('/item-map', requireAdmin, async (req, res, next) => {
     );
     await logAudit(req.db, req.user.id, 'UPSERT', 'amazon_item_map', d.vendor_sku, before || null, mapping, req.ip);
     res.json({ mapping, applied });
+  } catch (e) { handleError(e, res, next); }
+});
+
+// ---------------------------------------------------------------------------
+// Shipments: cartons, lot and expiry (rules in utils/amazonShipments.js)
+// ---------------------------------------------------------------------------
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
+const uuid = z.string().uuid();
+const shelfLife = z.number().int().positive().max(3650);
+const createShipmentSchema = z.object({ po_numbers: z.array(poNumberSchema).min(1).max(50) });
+// Only these columns can be written by PUT /shipments/:id (zod drops any other key).
+const headerSchema = z.object({
+  arn: z.string().trim().max(50).nullable().optional(),
+  ship_from: z.string().trim().max(1000).nullable().optional(),
+  requested_pickup_date: day.nullable().optional(),
+  carrier: z.string().trim().max(100).nullable().optional(),
+  mode: z.enum(['SP', 'LTL']).optional(),
+  total_weight_kg: z.number().nonnegative().nullable().optional(),
+  total_volume: z.number().nonnegative().nullable().optional(),
+  notes: z.string().max(2000).nullable().optional()
+});
+const size = z.number().positive().nullable().optional();
+const cartonsSchema = z.object({
+  cartons: z.array(z.object({
+    carton_number: z.number().int().positive(),
+    weight_kg: z.number().nonnegative().nullable().optional(),
+    length_cm: size, width_cm: size, height_cm: size,
+    items: z.array(z.object({
+      po_item_id: uuid,
+      batch_id: uuid,
+      quantity: z.number().int().positive(),            // in the PO item's ordered unit
+      expiry_date: day.nullable().optional()            // typed in: overrides the shelf-life expiry
+    })).max(200)
+  })).max(500)
+});
+const settingsSchema = z.object({
+  default_shelf_life_days: shelfLife.nullable().optional(),
+  ship_from: z.string().trim().max(1000).nullable().optional(),
+  recipes: z.array(z.object({ id: uuid, shelf_life_days: shelfLife.nullable() })).max(500).optional()
+});
+
+// GET /api/amazon/shipments?status=
+router.get('/shipments', async (req, res, next) => {
+  try {
+    const { status } = z.object({
+      status: z.enum(['draft', 'ready', 'asn_submitted', 'asn_accepted', 'asn_rejected', 'cancelled']).optional()
+    }).parse(req.query);
+    const { rows } = await req.db.query(
+      `SELECT s.id, s.status, s.arn, s.ship_to_party_id, s.requested_pickup_date, s.carrier, s.mode,
+              s.shipment_id, s.created_at, s.updated_at,
+              ARRAY(SELECT p.po_number FROM amazon_shipment_pos sp JOIN amazon_purchase_orders p ON p.id = sp.po_id
+                     WHERE sp.amazon_shipment_id = s.id ORDER BY p.po_number) AS po_numbers,
+              (SELECT COUNT(*)::int FROM amazon_cartons c WHERE c.amazon_shipment_id = s.id) AS cartons,
+              (SELECT COALESCE(SUM(ci.quantity), 0)::int FROM amazon_carton_items ci
+                 JOIN amazon_cartons c ON c.id = ci.carton_id WHERE c.amazon_shipment_id = s.id) AS quantity
+         FROM amazon_shipments s
+        WHERE ($1::text IS NULL OR s.status = $1)
+        ORDER BY s.created_at DESC LIMIT 500`, [status || null]
+    );
+    res.json(rows);
+  } catch (e) { handleError(e, res, next); }
+});
+
+// POST /api/amazon/shipments { po_numbers[] }: new draft; every PO must go to the same FC.
+router.post('/shipments', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const d = createShipmentSchema.parse(req.body);
+    const shipment = await withTransaction(async (client) => {
+      const id = await shipments.createShipment(client, d.po_numbers, req.user.id);
+      const saved = await shipments.getShipment(client, id);
+      await logAudit(client, req.user.id, 'CREATE', 'amazon_shipment', id, null, { po_numbers: d.po_numbers, ship_to: saved.ship_to_party_id }, req.ip);
+      return saved;
+    });
+    res.status(201).json(shipment);
+  } catch (e) { handleError(e, res, next); }
+});
+
+router.get('/shipments/:id', async (req, res, next) => {
+  try {
+    res.json(await shipments.getShipment(req.db, uuid.parse(req.params.id)));
+  } catch (e) { handleError(e, res, next); }
+});
+
+// PUT /api/amazon/shipments/:id: header fields (draft or ready).
+router.put('/shipments/:id', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const id = uuid.parse(req.params.id);
+    const d = headerSchema.parse(req.body || {});
+    const saved = await withTransaction(async (client) => {
+      const before = await shipments.getShipment(client, id);
+      await shipments.updateHeader(client, id, d);
+      await logAudit(client, req.user.id, 'UPDATE', 'amazon_shipment', id,
+        Object.fromEntries(Object.keys(d).map((k) => [k, before[k]])), d, req.ip);
+      return shipments.getShipment(client, id);
+    });
+    res.json(saved);
+  } catch (e) { handleError(e, res, next); }
+});
+
+// PUT /api/amazon/shipments/:id/cartons { cartons[] }: replace the whole carton plan of a draft.
+router.put('/shipments/:id/cartons', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const id = uuid.parse(req.params.id);
+    const d = cartonsSchema.parse(req.body || {});
+    const saved = await withTransaction(async (client) => {
+      const before = await shipments.getShipment(client, id);
+      await shipments.saveCartons(client, id, d.cartons);
+      const after = await shipments.getShipment(client, id);
+      await logAudit(client, req.user.id, 'UPDATE_CARTONS', 'amazon_shipment', id, before.cartons, after.cartons, req.ip);
+      return after;
+    });
+    res.json(saved);
+  } catch (e) { handleError(e, res, next); }
+});
+
+// GET /api/amazon/shipments/:id/batch-suggestions: per PO item, batches with stock, oldest first.
+router.get('/shipments/:id/batch-suggestions', async (req, res, next) => {
+  try {
+    res.json(await shipments.batchSuggestions(req.db, uuid.parse(req.params.id)));
+  } catch (e) { handleError(e, res, next); }
+});
+
+// POST /api/amazon/shipments/:id/ready | /draft | /cancel: status moves; stock follows.
+const moves = { ready: shipments.markReady, draft: shipments.backToDraft, cancel: shipments.cancelShipment };
+for (const [action, move] of Object.entries(moves)) {
+  router.post(`/shipments/:id/${action}`, requireEdit('shipping'), async (req, res, next) => {
+    try {
+      const id = uuid.parse(req.params.id);
+      const saved = await withTransaction(async (client) => {
+        const before = await shipments.getShipment(client, id);
+        await move(client, id, req.user.id);
+        const after = await shipments.getShipment(client, id);
+        await logAudit(client, req.user.id, `AMAZON_SHIPMENT_${action.toUpperCase()}`, 'amazon_shipment', id,
+          { status: before.status, shipment_id: before.shipment_id }, { status: after.status, shipment_id: after.shipment_id }, req.ip);
+        return after;
+      });
+      res.json(saved);
+    } catch (e) { handleError(e, res, next); }
+  });
+}
+
+// GET/PUT /api/amazon/settings (admin): default shelf life, ship-from, per-recipe shelf life.
+router.get('/settings', requireAdmin, async (req, res, next) => {
+  try {
+    const { rows: recipes } = await req.db.query('SELECT id, name, shelf_life_days FROM recipes ORDER BY name');
+    res.json({ ...(await shipments.getSettings(req.db)), recipes });
+  } catch (e) { next(e); }
+});
+
+router.put('/settings', requireAdmin, async (req, res, next) => {
+  try {
+    const d = settingsSchema.parse(req.body || {});
+    await withTransaction(async (client) => {
+      const before = await shipments.getSettings(client);
+      await shipments.saveSettings(client, d);
+      await logAudit(client, req.user.id, 'UPDATE', 'amazon_settings', null, before, d, req.ip);
+    });
+    const { rows: recipes } = await req.db.query('SELECT id, name, shelf_life_days FROM recipes ORDER BY name');
+    res.json({ ...(await shipments.getSettings(req.db)), recipes });
   } catch (e) { handleError(e, res, next); }
 });
 
