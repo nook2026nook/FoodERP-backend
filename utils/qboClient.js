@@ -80,7 +80,20 @@ async function exchangeCode(db, callbackUrl, realmIdFromQuery) {
 
 async function connection(db) {
   const { rows } = await db.query('SELECT * FROM qbo_auth_tokens ORDER BY updated_at DESC LIMIT 1');
-  return rows[0] || null;
+  const row = rows[0];
+  if (!row) return null;
+  try {
+    decrypt(row.access_token_enc);
+    decrypt(row.refresh_token_enc);
+  } catch (e) {
+    // A missing or malformed key is a server misconfiguration: keep the tokens.
+    if (/TOKEN_ENCRYPTION_KEY/.test(e.message)) throw e;
+    // TOKEN_ENCRYPTION_KEY was rotated: these tokens can never be read again, so forget
+    // them and the panel shows "not connected" and offers Connect.
+    await db.query('DELETE FROM qbo_auth_tokens WHERE realm_id = $1', [row.realm_id]);
+    return null;
+  }
+  return row;
 }
 
 /** A valid access token, refreshing (and persisting the rotation) when close to expiry. */

@@ -6,3 +6,5 @@ logs/
 !.env.example
 .vscode/
 .idea/
+# local secret-rotation notes
+SECURITY-ROTATION.md

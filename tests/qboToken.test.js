@@ -54,3 +54,21 @@ test('a fresh token is used without refreshing', async () => {
   await qboClient.api(pool).query('SELECT * FROM Invoice STARTPOSITION 1 MAXRESULTS 1');
   expect(OAuthClient.refreshUsingToken).not.toHaveBeenCalled();
 });
+
+test('tokens saved under an old TOKEN_ENCRYPTION_KEY count as disconnected and are removed', async () => {
+  const realKey = process.env.TOKEN_ENCRYPTION_KEY;
+  process.env.TOKEN_ENCRYPTION_KEY = 'ab'.repeat(32); // the "old" key
+  const oldAccess = encrypt('a');
+  const oldRefresh = encrypt('r');
+  process.env.TOKEN_ENCRYPTION_KEY = realKey;
+  await pool.query('DELETE FROM qbo_auth_tokens');
+  await pool.query(
+    `INSERT INTO qbo_auth_tokens (realm_id, access_token_enc, refresh_token_enc, access_token_expires_at, refresh_token_expires_at)
+     VALUES ('realm-old',$1,$2,NOW() + INTERVAL '1 hour', NOW() + INTERVAL '50 days')`,
+    [oldAccess, oldRefresh]
+  );
+
+  expect(await qboClient.connection(pool)).toBeNull();
+  expect((await pool.query('SELECT COUNT(*)::int AS n FROM qbo_auth_tokens')).rows[0].n).toBe(0);
+  await expect(qboClient.api(pool).query('SELECT * FROM Invoice')).rejects.toMatchObject({ status: 409 });
+});
