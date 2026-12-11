@@ -1,5 +1,6 @@
 // Amazon shipments: cartons, lot and expiry, stock deduction and reversal.
 const { api, pool, resetDb, userToken } = require('./helpers');
+const { isValidSscc } = require('../utils/sscc');
 
 const auth = (token) => ({ Authorization: `Bearer ${token}` });
 let admin; let clerk; let guest;
@@ -160,11 +161,48 @@ test('expiry: missing shelf life blocks ready; manual expiry and recipe shelf li
   expect(res.body.recipes.find((r) => r.id === ids.honey).shelf_life_days).toBe(180);
 });
 
+test('labels need a ready shipment; ready needs a GS1 company prefix', async () => {
+  let res = await api().get(`/api/amazon/shipments/${ids.ship}/labels`).set(auth(clerk));
+  expect(res.status).toBe(409);
+  expect(res.body.error).toMatch(/once the shipment is ready; it is draft/);
+
+  res = await move(ids.ship, 'ready');
+  expect(res.status).toBe(409);
+  expect(res.body.error).toBe('Set the GS1 company prefix in Amazon settings');
+
+  expect((await api().put('/api/amazon/settings').set(auth(admin)).send({ gs1_company_prefix: '12AB567' })).status).toBe(400);
+  expect((await api().put('/api/amazon/settings').set(auth(admin)).send({ gs1_company_prefix: '123456' })).status).toBe(400);
+  expect((await api().put('/api/amazon/settings').set(auth(admin)).send({ sscc_extension_digit: 10 })).status).toBe(400);
+  res = await api().put('/api/amazon/settings').set(auth(admin)).send({ gs1_company_prefix: '0614141', sscc_extension_digit: 1 });
+  expect(res.status).toBe(200);
+  expect(res.body).toMatchObject({ gs1_company_prefix: '0614141', sscc_extension_digit: 1 });
+});
+
 test('ready deducts stock through one Amazon ERP shipment that recall sees', async () => {
   await api().put(`/api/amazon/shipments/${ids.ship}`).set(auth(clerk)).send({ requested_pickup_date: '2027-01-20', carrier: 'UPS', mode: 'SP' });
   const res = await move(ids.ship, 'ready');
   expect(res.status).toBe(200);
   expect(res.body.status).toBe('ready');
+  // Every carton gets a valid SSCC: extension 1 + prefix 0614141 + serial + check digit.
+  ids.ssccs = res.body.cartons.map((c) => c.sscc);
+  expect(ids.ssccs).toHaveLength(2);
+  for (const sscc of ids.ssccs) {
+    expect(sscc).toMatch(/^10614141\d{10}$/);
+    expect(isValidSscc(sscc)).toBe(true);
+  }
+  expect(new Set(ids.ssccs).size).toBe(2);
+
+  const labels = await api().get(`/api/amazon/shipments/${ids.ship}/labels`).set(auth(clerk));
+  expect(labels.status).toBe(200);
+  expect(labels.headers['content-type']).toMatch(/text\/html/);
+  for (const sscc of ids.ssccs) expect(labels.text).toContain(`(00) ${sscc}`);
+  expect(labels.text).toContain('@page { size: 101.6mm 152.4mm');
+  expect(labels.text.match(/<section class="label">/g)).toHaveLength(2);
+  expect(labels.text).toContain('1 of 2');
+  expect(labels.text).toContain('B-A1');
+  expect(labels.text).toContain('2027-03-31');
+  expect(labels.text).toContain('<svg');
+  expect((await api().get(`/api/amazon/shipments/${ids.ship}/labels`).set(auth(guest))).status).toBe(403);
   expect(res.body.cartons.flatMap((c) => c.items).map((l) => [l.expiry_date, l.expiry_source])).toEqual([
     ['2027-02-28', 'shelf_life'], ['2027-03-31', 'manual'], ['2027-03-30', 'shelf_life']
   ]);
@@ -198,8 +236,19 @@ test('back to draft and cancel return the stock', async () => {
   expect(totalBags(await stock(ids.a1))).toBe(5 * 12 + 6);
   expect(await stock(ids.a2)).toEqual({ boxes: 10, bags: 0 });
   expect((await pool.query("SELECT COUNT(*)::int AS n FROM shipments WHERE source = 'Amazon'")).rows[0].n).toBe(0);
+  // Back in draft the cartons keep their SSCCs, also when the plan is saved again.
+  expect(res.body.cartons.map((c) => c.sscc)).toEqual(ids.ssccs);
+  const plan = res.body.cartons.map((c) => ({
+    carton_number: c.carton_number,
+    items: c.items.map((l) => ({ po_item_id: l.po_item_id, batch_id: l.batch_id, quantity: l.quantity, ...(l.expiry_source === 'manual' ? { expiry_date: l.expiry_date } : {}) }))
+  }));
+  res = await cartons(ids.ship, plan);
+  expect(res.status).toBe(200);
+  expect(res.body.cartons.map((c) => c.sscc)).toEqual(ids.ssccs);
 
-  expect((await move(ids.ship, 'ready')).status).toBe(200);
+  res = await move(ids.ship, 'ready');
+  expect(res.status).toBe(200);
+  expect(res.body.cartons.map((c) => c.sscc)).toEqual(ids.ssccs);
   res = await move(ids.ship, 'cancel');
   expect(res.status).toBe(200);
   expect(res.body).toMatchObject({ status: 'cancelled', shipment_id: null });
@@ -212,4 +261,16 @@ test('back to draft and cancel return the stock', async () => {
   expect(again.body.items[0]).toMatchObject({ limit: 2, remaining: 2 });
   const list = await api().get('/api/amazon/shipments').set(auth(clerk));
   expect(list.body.map((s) => [s.status, s.po_numbers])).toEqual([['draft', ['PO2']], ['cancelled', ['PO1', 'PO2']]]);
+  expect((await api().get(`/api/amazon/shipments/${ids.ship}/labels`).set(auth(clerk))).status).toBe(409);
+
+  // SSCCs never repeat, not even after the first shipment was cancelled.
+  ids.second = again.body.id;
+  expect((await cartons(ids.second, [{ carton_number: 1, items: [line(ids.po2['1'], ids.a2, 2)] }])).status).toBe(200);
+  res = await move(ids.second, 'ready');
+  expect(res.status).toBe(200);
+  const [sscc] = res.body.cartons.map((c) => c.sscc);
+  expect(isValidSscc(sscc)).toBe(true);
+  expect(ids.ssccs).not.toContain(sscc);
+  const { rows: [{ n }] } = await pool.query('SELECT COUNT(DISTINCT sscc)::int AS n FROM amazon_cartons WHERE sscc IS NOT NULL');
+  expect(n).toBe(3);
 });

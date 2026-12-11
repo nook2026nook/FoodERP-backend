@@ -10,6 +10,7 @@
 const { httpError } = require('./stock');
 const { lockBatches, shippableStock, allocateLine, refreshShipStatus } = require('./finishedStock');
 const { BAGS_PER_BOX } = require('./production');
+const { nextSscc, ssccSettings, PREFIX_KEY, EXTENSION_KEY } = require('./sscc');
 
 const SHELF_LIFE_KEY = 'amazon_default_shelf_life_days';
 const SHIP_FROM_KEY = 'amazon_ship_from';
@@ -30,16 +31,24 @@ function addDays(isoDate, days) {
 async function getSettings(db) {
   const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHELF_LIFE_KEY, SHIP_FROM_KEY]]);
   const v = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  return { default_shelf_life_days: v[SHELF_LIFE_KEY] ? Number(v[SHELF_LIFE_KEY]) : null, ship_from: v[SHIP_FROM_KEY] || null };
+  return {
+    default_shelf_life_days: v[SHELF_LIFE_KEY] ? Number(v[SHELF_LIFE_KEY]) : null,
+    ship_from: v[SHIP_FROM_KEY] || null,
+    ...(await ssccSettings(db))
+  };
 }
 
-async function saveSettings(db, { default_shelf_life_days: days, ship_from: shipFrom, recipes = [] }) {
+async function saveSettings(db, {
+  default_shelf_life_days: days, ship_from: shipFrom, gs1_company_prefix: prefix, sscc_extension_digit: ext, recipes = []
+}) {
   const put = (key, value) => db.query(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`, [key, value]
   );
   if (days !== undefined) await put(SHELF_LIFE_KEY, days == null ? null : String(days));
   if (shipFrom !== undefined) await put(SHIP_FROM_KEY, shipFrom || null);
+  if (prefix !== undefined) await put(PREFIX_KEY, prefix || null);
+  if (ext !== undefined) await put(EXTENSION_KEY, String(ext));
   for (const r of recipes) {
     const { rowCount } = await db.query('UPDATE recipes SET shelf_life_days = $2, updated_at = NOW() WHERE id = $1', [r.id, r.shelf_life_days]);
     if (!rowCount) throw httpError(400, 'Recipe not found');
@@ -194,12 +203,17 @@ async function saveCartons(client, id, cartons) {
   const s = await loadShipment(client, id, { lock: true });
   requireStatus(s, ['draft'], 'change cartons');
   await checkPlan(client, id, cartons);
+  // A carton that was ready before keeps its SSCC (its label may already be printed).
+  const { rows: issued } = await client.query(
+    'SELECT carton_number, sscc FROM amazon_cartons WHERE amazon_shipment_id = $1 AND sscc IS NOT NULL', [id]
+  );
+  const ssccByNumber = new Map(issued.map((r) => [r.carton_number, r.sscc]));
   await client.query('DELETE FROM amazon_cartons WHERE amazon_shipment_id = $1', [id]);
   for (const c of cartons) {
     const { rows: [carton] } = await client.query(
-      `INSERT INTO amazon_cartons (amazon_shipment_id, carton_number, weight_kg, length_cm, width_cm, height_cm)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-      [id, c.carton_number, c.weight_kg ?? null, c.length_cm ?? null, c.width_cm ?? null, c.height_cm ?? null]
+      `INSERT INTO amazon_cartons (amazon_shipment_id, carton_number, sscc, weight_kg, length_cm, width_cm, height_cm)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+      [id, c.carton_number, ssccByNumber.get(c.carton_number) || null, c.weight_kg ?? null, c.length_cm ?? null, c.width_cm ?? null, c.height_cm ?? null]
     );
     for (const l of c.items) {
       await client.query(
@@ -241,6 +255,13 @@ async function markReady(client, id, userId) {
   }
   for (const l of lines) {
     await client.query('UPDATE amazon_carton_items SET expiry_date = $2, expiry_source = $3 WHERE id = $1', [l.id, l.expiry_date, l.expiry_source]);
+  }
+  // Every carton gets an SSCC once; numbers already issued are kept, never reused.
+  const { rows: unlabelled } = await client.query(
+    'SELECT id FROM amazon_cartons WHERE amazon_shipment_id = $1 AND sscc IS NULL ORDER BY carton_number', [id]
+  );
+  for (const c of unlabelled) {
+    await client.query('UPDATE amazon_cartons SET sscc = $2 WHERE id = $1', [c.id, await nextSscc(client)]);
   }
 
   const { rows: pos } = await client.query(
@@ -310,7 +331,7 @@ async function getShipment(db, id) {
   );
   const { rows: cartons } = await db.query('SELECT * FROM amazon_cartons WHERE amazon_shipment_id = $1 ORDER BY carton_number', [id]);
   const { rows: lines } = await db.query(
-    `SELECT ci.*, p.po_number, i.item_seq, i.asin, i.vendor_sku
+    `SELECT ci.*, p.po_number, i.item_seq, i.asin, i.vendor_sku, i.ordered_unit
        FROM amazon_carton_items ci
        JOIN amazon_cartons c ON c.id = ci.carton_id
        JOIN amazon_po_items i ON i.id = ci.po_item_id

@@ -5,6 +5,7 @@ const { logAudit } = require('../utils/audit');
 const amazonClient = require('../utils/amazonClient');
 const { syncPurchaseOrders } = require('../utils/amazonSync');
 const shipments = require('../utils/amazonShipments');
+const { labelsHtml } = require('../utils/amazonLabels');
 const { withTransaction } = require('../db');
 
 const router = express.Router();
@@ -178,6 +179,9 @@ const cartonsSchema = z.object({
 const settingsSchema = z.object({
   default_shelf_life_days: shelfLife.nullable().optional(),
   ship_from: z.string().trim().max(1000).nullable().optional(),
+  // GS1 company prefix: 7-10 digits; with the extension digit and serial it makes the 18-digit SSCC.
+  gs1_company_prefix: z.string().trim().regex(/^\d{7,10}$/, 'The GS1 company prefix is 7 to 10 digits').nullable().optional(),
+  sscc_extension_digit: z.number().int().min(0).max(9).optional(),
   recipes: z.array(z.object({ id: uuid, shelf_life_days: shelfLife.nullable() })).max(500).optional()
 });
 
@@ -259,6 +263,15 @@ router.put('/shipments/:id/cartons', requireEdit('shipping'), async (req, res, n
 router.get('/shipments/:id/batch-suggestions', async (req, res, next) => {
   try {
     res.json(await shipments.batchSuggestions(req.db, uuid.parse(req.params.id)));
+  } catch (e) { handleError(e, res, next); }
+});
+
+// GET /api/amazon/shipments/:id/labels: printable 4x6 in carton labels (HTML), ready or later.
+// Bearer auth like every API call: the frontend fetches the HTML and opens it in a new window.
+router.get('/shipments/:id/labels', async (req, res, next) => {
+  try {
+    const html = await labelsHtml(req.db, uuid.parse(req.params.id));
+    res.set('Cache-Control', 'no-store').type('html').send(html);
   } catch (e) { handleError(e, res, next); }
 });
 
