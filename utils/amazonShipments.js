@@ -474,7 +474,16 @@ async function getShipment(db, id) {
     quantity: lines.reduce((a, l) => a + l.quantity, 0)
   };
   const netWeight = netWeightLbs(lines, new Map(items.map((i) => [i.id, i])));
-  return { ...s, pos, cartons, items, totals, net_weight_lbs_estimate: netWeight };
+  // Settings the shipment screen needs; GET /settings is admin-only, clerks build shipments too.
+  const { rows: [extra] } = await db.query(
+    `SELECT (SELECT value FROM app_settings WHERE key = $2) AS carton_id_type,
+            (SELECT days FROM amazon_fc_transit_days WHERE fc_code = $1) AS fc_transit_days`, [s.ship_to_party_id, CARTON_ID_TYPE_KEY]
+  );
+  return {
+    ...s, pos, cartons, items, totals, net_weight_lbs_estimate: netWeight,
+    carton_id_type: CARTON_ID_TYPES.includes(extra.carton_id_type) ? extra.carton_id_type : 'SSCC',
+    fc_transit_days: extra.fc_transit_days
+  };
 }
 
 /** For each PO item: batches of its product with stock, oldest first, with the expiry they would get. */

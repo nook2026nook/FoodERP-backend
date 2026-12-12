@@ -99,7 +99,7 @@ test('estimated delivery = ship date + the FC transit days, unless typed in', as
   expect(saved.body).toMatchObject({ fc_transit_days: [{ fc_code: 'YYZ4', days: 3 }], amazon_carton_id_type: 'SSCC', po_fc_codes: ['YYZ4'] });
 
   let res = await header(ids.ship, { requested_pickup_date: dayOffset(-5) });
-  expect(res.body).toMatchObject({ estimated_delivery_date: dayOffset(-2), carrier_scac: 'UPSN' });
+  expect(res.body).toMatchObject({ estimated_delivery_date: dayOffset(-2), carrier_scac: 'UPSN', carton_id_type: 'SSCC', fc_transit_days: 3 });
   res = await header(ids.ship, { requested_pickup_date: dayOffset(-4) });
   expect(res.body.estimated_delivery_date).toBe(dayOffset(-1)); // still the default: it follows
   res = await header(ids.ship, { estimated_delivery_date: dayOffset(0) });
@@ -181,6 +181,7 @@ test('AMZNCC: no SSCC on ready; Amazon carton IDs typed or imported, validated a
   expect(plan((await post(ids.ship2, 'auto-pack')).body)).toEqual([[1, 'M-0901:6'], [2, 'M-0901:6']]); // units_per_case 6
   await header(ids.ship2, { requested_pickup_date: dayOffset(-1), mode: 'SP' });
   const ready = await post(ids.ship2, 'ready');
+  expect(ready.body.carton_id_type).toBe('AMZNCC');
   expect(ready.status).toBe(200);
   expect(ready.body.cartons.map((c) => c.sscc)).toEqual([null, null]);
 
