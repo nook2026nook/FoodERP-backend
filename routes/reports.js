@@ -72,7 +72,7 @@ router.get('/shipments', requireMenuAccess('reports'), async (req, res, next) =>
 router.get('/wastage', requireMenuAccess('wastage'), async (req, res, next) => {
   try {
     const { rows } = await req.db.query(
-      `SELECT b.id, b.batch_number, r.name AS recipe_name, b.production_date, b.status,
+      `SELECT b.id, b.batch_number, r.name AS recipe_name, b.production_date, b.best_before_date, b.status,
               b.bins_count, b.scale_basis, b.theoretical_dough_grams, b.packaged_weight_grams,
               b.variance_delta_grams, b.total_pkg_cost, b.bag575_cost, b.box575_cost,
               b.bag312_cost, b.box312_cost, b.other_pkg_cost, b.packaged_at,

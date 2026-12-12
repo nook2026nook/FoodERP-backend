@@ -4,41 +4,33 @@
  * - ready: one ERP shipment (source 'Amazon') with lines + allocations from the carton
  *   batches, so stock is deducted and FSMA recall sees Amazon as a customer.
  * - back to draft / cancel: that ERP shipment is deleted and its stock returns.
- * Lot = batch_number; expiry = production_date + shelf life (recipe, else the default
- * setting) unless typed in per carton line. Nothing is guessed: no expiry, no "ready".
+ * Lot = batch_number; expiry = the batch's best before date unless typed in per carton line.
+ * Nothing is guessed: no expiry, no "ready".
  */
 const { httpError } = require('./stock');
 const { lockBatches, shippableStock, allocateLine, refreshShipStatus } = require('./finishedStock');
 const { BAGS_PER_BOX } = require('./production');
 const { nextSscc, ssccSettings, PREFIX_KEY, EXTENSION_KEY } = require('./sscc');
 
-const SHELF_LIFE_KEY = 'amazon_default_shelf_life_days';
 const SHIP_FROM_KEY = 'amazon_ship_from';
 const SHIP_FROM_PARTY_KEY = 'amazon_ship_from_party_id';
 const SELLING_PARTY_KEY = 'amazon_selling_party_id';
-const DAY_MS = 24 * 60 * 60 * 1000;
+const GRAMS_PER_LB = 453.59237;
 
-// shortcut: one Amazon "each" = one mapped unit (box or bag) and a case holds unit_size eaches; confirm on a real PO.
+// Client: one Amazon unit = one single bag (so Amazon SKUs map to unit_type 'bag'); a case holds unit_size units.
 const stockUnitsPer = (item) => (item.ordered_unit === 'Cases' ? (item.ordered_unit_size || 1) : 1);
 /** The most that may ship for a PO item: the accepted quantity once Amazon sets it, else ordered. */
 const limitOf = (item) => item.accepted_qty ?? item.ordered_qty ?? 0;
 const itemLabel = (i) => `PO ${i.po_number} item ${i.item_seq}${i.vendor_sku ? ` (${i.vendor_sku})` : ''}`;
 
-/** 'YYYY-MM-DD' + days, or null when no shelf life is known. */
-function addDays(isoDate, days) {
-  if (!isoDate || !days) return null;
-  return new Date(new Date(`${isoDate}T00:00:00Z`).getTime() + days * DAY_MS).toISOString().slice(0, 10);
-}
-
 async function getSettings(db) {
-  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHELF_LIFE_KEY, SHIP_FROM_KEY, SHIP_FROM_PARTY_KEY, SELLING_PARTY_KEY]]);
+  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHIP_FROM_KEY, SHIP_FROM_PARTY_KEY, SELLING_PARTY_KEY]]);
   const v = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   // Vendor codes seen on POs: the selling party used when the setting is empty.
   const { rows: parties } = await db.query(
     'SELECT DISTINCT selling_party_id FROM amazon_purchase_orders WHERE selling_party_id IS NOT NULL ORDER BY selling_party_id'
   );
   return {
-    default_shelf_life_days: v[SHELF_LIFE_KEY] ? Number(v[SHELF_LIFE_KEY]) : null,
     ship_from: v[SHIP_FROM_KEY] || null,
     ...(await ssccSettings(db)),
     amazon_ship_from_party_id: v[SHIP_FROM_PARTY_KEY] || null,
@@ -48,23 +40,18 @@ async function getSettings(db) {
 }
 
 async function saveSettings(db, {
-  default_shelf_life_days: days, ship_from: shipFrom, gs1_company_prefix: prefix, sscc_extension_digit: ext,
-  amazon_ship_from_party_id: shipFromParty, amazon_selling_party_id: sellingParty, recipes = []
+  ship_from: shipFrom, gs1_company_prefix: prefix, sscc_extension_digit: ext,
+  amazon_ship_from_party_id: shipFromParty, amazon_selling_party_id: sellingParty
 }) {
   const put = (key, value) => db.query(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`, [key, value]
   );
-  if (days !== undefined) await put(SHELF_LIFE_KEY, days == null ? null : String(days));
   if (shipFrom !== undefined) await put(SHIP_FROM_KEY, shipFrom || null);
   if (prefix !== undefined) await put(PREFIX_KEY, prefix || null);
   if (ext !== undefined) await put(EXTENSION_KEY, String(ext));
   if (shipFromParty !== undefined) await put(SHIP_FROM_PARTY_KEY, shipFromParty || null);
   if (sellingParty !== undefined) await put(SELLING_PARTY_KEY, sellingParty || null);
-  for (const r of recipes) {
-    const { rowCount } = await db.query('UPDATE recipes SET shelf_life_days = $2, updated_at = NOW() WHERE id = $1', [r.id, r.shelf_life_days]);
-    if (!rowCount) throw httpError(400, 'Recipe not found');
-  }
 }
 
 async function loadShipment(db, id, { lock = false } = {}) {
@@ -81,7 +68,7 @@ function requireStatus(s, allowed, action) {
 async function shipmentItems(db, shipmentId) {
   const { rows } = await db.query(
     `SELECT i.id, i.item_seq, i.asin, i.vendor_sku, i.ordered_qty, i.ordered_unit, i.ordered_unit_size, i.accepted_qty,
-            i.recipe_id, i.format, i.unit_type, r.name AS recipe_name, r.shelf_life_days, p.po_number,
+            i.recipe_id, i.format, i.unit_type, r.name AS recipe_name, p.po_number,
             COALESCE((SELECT SUM(ci.quantity) FROM amazon_carton_items ci
                         JOIN amazon_cartons c ON c.id = ci.carton_id
                         JOIN amazon_shipments s ON s.id = c.amazon_shipment_id
@@ -132,10 +119,39 @@ async function updateHeader(client, id, fields) {
       [id, ...cols.map((c) => fields[c])]
     );
   }
-  // The ERP shipment ships on the pickup date.
+  // The ERP shipment ships on the pickup date and carries the invoice number.
   if (s.shipment_id && fields.requested_pickup_date) {
     await client.query('UPDATE shipments SET shipped_at = $2, updated_at = NOW() WHERE id = $1', [s.shipment_id, fields.requested_pickup_date]);
   }
+  if (s.shipment_id && fields.invoice_number !== undefined) {
+    const invoice = await erpInvoiceNumber(client, { ...s, invoice_number: fields.invoice_number });
+    await client.query('UPDATE shipments SET invoice_number = $2, updated_at = NOW() WHERE id = $1', [s.shipment_id, invoice]);
+  }
+}
+
+/** Invoice # of the ERP stock shipment: the QuickBooks invoice # (shipment reference) when set, else AMZ-<POs>. */
+async function erpInvoiceNumber(client, s) {
+  if (s.invoice_number) return s.invoice_number.slice(0, 100);
+  const { rows: pos } = await client.query(
+    `SELECT p.po_number FROM amazon_shipment_pos sp JOIN amazon_purchase_orders p ON p.id = sp.po_id
+      WHERE sp.amazon_shipment_id = $1 ORDER BY p.po_number`, [s.id]
+  );
+  return `AMZ-${pos.map((p) => p.po_number).join('-')}`.slice(0, 100);
+}
+
+/**
+ * Net product weight of carton lines in lbs: bags x bag size from the format ('575g' -> 575 g).
+ * Cartons, cases and pallets are not included (their weight is not known).
+ */
+function netWeightLbs(lines, itemsById) {
+  let grams = 0;
+  for (const l of lines) {
+    const item = itemsById.get(l.po_item_id);
+    if (!item?.format) continue;
+    const bags = l.quantity * stockUnitsPer(item) * (item.unit_type === 'box' ? BAGS_PER_BOX : 1);
+    grams += bags * parseInt(item.format, 10);
+  }
+  return Math.round((grams / GRAMS_PER_LB) * 100) / 100;
 }
 
 /**
@@ -152,11 +168,10 @@ async function checkPlan(client, shipmentId, cartons) {
   const batchIds = [...new Set(lines.map((l) => l.batch_id))];
   await lockBatches(client, batchIds);
   const { rows: batchRows } = await client.query(
-    `SELECT b.id, b.batch_number, b.recipe_id, b.production_date, r.name AS recipe_name, r.shelf_life_days
+    `SELECT b.id, b.batch_number, b.recipe_id, b.best_before_date, r.name AS recipe_name
        FROM production_batches b JOIN recipes r ON r.id = b.recipe_id WHERE b.id = ANY($1::uuid[])`, [batchIds]
   );
   const batches = new Map(batchRows.map((b) => [b.id, b]));
-  const { default_shelf_life_days: defaultDays } = await getSettings(client);
 
   const planned = new Map(); // po_item_id -> quantity
   const need = new Map();    // batch|format -> { boxes, bags }
@@ -183,8 +198,8 @@ async function checkPlan(client, shipmentId, cartons) {
     if (line.expiry_date) {
       line.expiry_source = 'manual';
     } else {
-      line.expiry_date = addDays(batch.production_date, batch.shelf_life_days ?? defaultDays);
-      line.expiry_source = line.expiry_date ? 'shelf_life' : null;
+      line.expiry_date = batch.best_before_date;
+      line.expiry_source = line.expiry_date ? 'best_before' : null;
     }
   }
 
@@ -286,9 +301,9 @@ async function markReady(client, id, userId) {
   const lines = plan.flatMap((c) => c.items);
   if (!lines.length) throw httpError(409, 'Add cartons with items before marking the shipment ready');
 
-  const noExpiry = [...new Set(lines.filter((l) => !l.expiry_date).map((l) => l.item.recipe_name))].sort();
+  const noExpiry = [...new Set(lines.filter((l) => !l.expiry_date).map((l) => l.lot_number))].sort();
   if (noExpiry.length) {
-    throw httpError(409, `Set shelf life for recipe ${noExpiry.join(', ')} (or a default shelf life), or type an expiry date on those carton lines`);
+    throw httpError(409, `Batch ${noExpiry.join(', ')} has no best before date: set it in Production, or type an expiry date on those carton lines`);
   }
   for (const l of lines) {
     await client.query('UPDATE amazon_carton_items SET expiry_date = $2, expiry_source = $3 WHERE id = $1', [l.id, l.expiry_date, l.expiry_source]);
@@ -301,14 +316,10 @@ async function markReady(client, id, userId) {
     await client.query('UPDATE amazon_cartons SET sscc = $2 WHERE id = $1', [c.id, await nextSscc(client)]);
   }
 
-  const { rows: pos } = await client.query(
-    `SELECT p.po_number FROM amazon_shipment_pos sp JOIN amazon_purchase_orders p ON p.id = sp.po_id
-      WHERE sp.amazon_shipment_id = $1 ORDER BY p.po_number`, [id]
-  );
   const { rows: [erp] } = await client.query(
     `INSERT INTO shipments (invoice_number, customer_name, shipped_at, source, qbo_sync_status)
      VALUES ($1, 'Amazon.ca', COALESCE($2::date, CURRENT_DATE), 'Amazon', 'NOT_REQUIRED') RETURNING id`,
-    [`AMZ-${pos.map((p) => p.po_number).join('-')}`.slice(0, 100), s.requested_pickup_date]
+    [await erpInvoiceNumber(client, s), s.requested_pickup_date]
   );
 
   // One ERP line per PO item and batch, in stock units, drawn from exactly that batch.
@@ -403,13 +414,13 @@ async function getShipment(db, id) {
     weight_kg: cartons.reduce((a, c) => a + Number(c.weight_kg || 0), 0),
     quantity: lines.reduce((a, l) => a + l.quantity, 0)
   };
-  return { ...s, pos, cartons, items, totals };
+  const netWeight = netWeightLbs(lines, new Map(items.map((i) => [i.id, i])));
+  return { ...s, pos, cartons, items, totals, net_weight_lbs_estimate: netWeight };
 }
 
 /** For each PO item: batches of its product with stock, oldest first, with the expiry they would get. */
 async function batchSuggestions(db, id) {
   await loadShipment(db, id);
-  const { default_shelf_life_days: defaultDays } = await getSettings(db);
   const out = [];
   for (const item of await shipmentItems(db, id)) {
     const entry = { po_item_id: item.id, po_number: item.po_number, item_seq: item.item_seq, vendor_sku: item.vendor_sku, mapped: Boolean(item.recipe_id && item.format && item.unit_type), batches: [] };
@@ -422,7 +433,7 @@ async function batchSuggestions(db, id) {
           batch_id: b.batch_id, batch_number: b.batch_number, production_date: b.production_date,
           boxes_on_hand: b.boxes_on_hand, bags_on_hand: b.bags_on_hand,
           available_qty: Math.floor(units / per), // in the PO item's ordered unit
-          expiry_date: addDays(b.production_date, item.shelf_life_days ?? defaultDays)
+          expiry_date: b.best_before_date
         });
       }
     }
@@ -433,5 +444,5 @@ async function batchSuggestions(db, id) {
 
 module.exports = {
   getSettings, saveSettings, createShipment, updateHeader, saveCartons, markReady, backToDraft, reopenRejected,
-  cancelShipment, getShipment, batchSuggestions, addDays, loadShipment, requireStatus
+  cancelShipment, getShipment, batchSuggestions, loadShipment, requireStatus, netWeightLbs
 };

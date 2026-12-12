@@ -10,6 +10,7 @@ const {
   bakingRequirements, packagingRequirements, yieldVariance, fifoSplit
 } = require('../utils/production');
 const { refundStage, deductStage, availableLots, httpError } = require('../utils/stock');
+const { applyBestBefore } = require('../utils/bestBefore');
 
 const router = express.Router();
 router.use(authenticate, requireMenuAccess('production', 'wastage', 'recall', 'ready_to_ship', 'shipping'));
@@ -27,10 +28,13 @@ const countsSchema = {
   boxes_312g: z.number().int().min(0).default(0)
 };
 
+// Best before date: omitted = the rule (or a date typed earlier), a date = typed override, null = back to the rule.
+const bestBefore = date.nullable().optional();
 const planSchema = z.object({
   batch_number: z.string().trim().min(1).max(100),
   recipe_id: z.string().uuid(),
   production_date: date.optional(),
+  best_before_date: bestBefore,
   bins_count: z.number().positive(),
   scale_basis: z.enum(['batch', 'bin']).optional()
 });
@@ -41,6 +45,7 @@ const bakingGroupSchema = z.object({
   batch_number: z.string().trim().min(1).max(100),
   original_batch_number: z.string().trim().min(1).max(100).optional(),
   production_date: date,
+  best_before_date: bestBefore,
   baking_employees: employeeNamesSchema,
   ignore_split_mismatch: ignoreMismatch,
   runs: z.array(z.object({
@@ -162,7 +167,7 @@ router.get('/', async (req, res, next) => {
   try {
     const { rows } = await req.db.query(
       `SELECT b.id, b.batch_number, b.recipe_id, r.name AS recipe_name, b.production_date,
-              b.bins_count, b.bins_large_count, b.bins_small_count, b.baking_employees,
+              b.best_before_date, b.best_before_manual, b.bins_count, b.bins_large_count, b.bins_small_count, b.baking_employees,
               b.packaging_employees, b.packaging_date, b.scale_basis, b.status, b.status_note,
               b.theoretical_dough_grams, b.packaged_weight_grams, b.variance_delta_grams,
               b.total_pkg_cost, b.packaged_at, b.created_at,
@@ -260,6 +265,7 @@ router.post('/plan', requireEdit('production'), async (req, res, next) => {
          VALUES ($1,$2,COALESCE($3::date, CURRENT_DATE),$4,$5,$6,'Planned') RETURNING id`,
         [d.batch_number, d.recipe_id, d.production_date || null, d.bins_count, basis, theoretical_dough_grams]
       );
+      await applyBestBefore(client, rows[0].id, d.best_before_date);
       const saved = await batchDetail(client, rows[0].id);
       await logAudit(client, req.user.id, 'CREATE', 'production_batch', saved.id, null, saved, req.ip);
       return saved;
@@ -312,6 +318,7 @@ async function saveBaking(req, res, next, editBatchId = null) {
         [d.recipe_id, d.production_date || null, d.bins_count, basis,
          v.theoretical_dough_grams, before?.packaged_at ? v.variance_delta_grams : 0, nextStatus, batchId]
       );
+      await applyBestBefore(client, batchId, d.best_before_date);
 
       const saved = await batchDetail(client, batchId);
       await logAudit(client, req.user.id, existing ? 'UPDATE' : 'CREATE', 'production_batch', batchId, before, saved, req.ip);
@@ -398,6 +405,7 @@ router.post('/baking/group', requireEdit('production'), async (req, res, next) =
            JSON.stringify(d.baking_employees), basis, v.theoretical_dough_grams,
            before?.packaged_at ? v.variance_delta_grams : 0, nextStatus, batchId]
         );
+        await applyBestBefore(client, batchId, d.best_before_date);
         const after = await batchDetail(client, batchId);
         await logAudit(client, req.user.id, existing ? 'UPDATE' : 'CREATE',
           'production_batch', batchId, before, after, req.ip);

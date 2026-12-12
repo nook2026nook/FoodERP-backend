@@ -55,7 +55,7 @@ async function onHand(db, batchIds) {
 
 async function batchesById(db, batchIds) {
   const { rows } = await db.query(
-    `SELECT b.id, b.batch_number, r.name AS recipe_name, b.production_date, b.status,
+    `SELECT b.id, b.batch_number, r.name AS recipe_name, b.production_date, b.best_before_date, b.status,
             b.bins_count, b.scale_basis, p.bags_575g, p.boxes_575g, p.bags_312g, p.boxes_312g
        FROM production_batches b
        JOIN recipes r ON r.id = b.recipe_id
@@ -111,13 +111,13 @@ router.get('/traceability', async (req, res, next) => {
 
     const lotIds = lots.map(l => l.lot_id);
     const used = lotIds.length ? (await req.db.query(
-      `SELECT a.lot_id, a.batch_id, b.batch_number, b.production_date, b.status, r.name AS recipe_name,
+      `SELECT a.lot_id, a.batch_id, b.batch_number, b.production_date, b.best_before_date, b.status, r.name AS recipe_name,
               SUM(a.quantity) AS quantity
          FROM batch_lot_allocations a
          JOIN production_batches b ON b.id = a.batch_id
          JOIN recipes r ON r.id = b.recipe_id
         WHERE a.lot_id = ANY($1::uuid[])
-        GROUP BY a.lot_id, a.batch_id, b.batch_number, b.production_date, b.status, r.name
+        GROUP BY a.lot_id, a.batch_id, b.batch_number, b.production_date, b.best_before_date, b.status, r.name
         ORDER BY b.production_date, b.batch_number`, [lotIds]
     )).rows : [];
 
@@ -141,7 +141,7 @@ router.get('/traceability', async (req, res, next) => {
       for (const u of usages) {
         const batch = {
           batch_number: u.batch_number, recipe_name: u.recipe_name,
-          production_date: u.production_date, status: u.status
+          production_date: u.production_date, best_before_date: u.best_before_date, status: u.status
         };
         const sold = shipmentsByBatch.get(u.batch_id) || [];
         if (!sold.length) rows.push({ lot, used: Number(u.quantity), batch, shipment: null });

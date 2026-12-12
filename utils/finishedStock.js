@@ -19,7 +19,7 @@ async function lockBatches(client, batchIds) {
 /** Shippable stock of one recipe/format, oldest batch first. */
 async function shippableStock(client, recipeId, format, batchId = null) {
   const { rows } = await client.query(
-    `SELECT batch_id, batch_number, production_date, status, boxes_on_hand, bags_on_hand
+    `SELECT batch_id, batch_number, production_date, best_before_date, status, boxes_on_hand, bags_on_hand
        FROM batch_finished_stock
       WHERE recipe_id = $1 AND format = $2 AND status = ANY($3::text[])
         AND ($4::uuid IS NULL OR batch_id = $4)

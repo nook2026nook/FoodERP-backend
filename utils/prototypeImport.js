@@ -17,6 +17,7 @@ const { calculateRecipeCost, ROUND } = require('./costing');
 const { costPerUnit, loadRecipe } = require('./recipeData');
 const { yieldVariance, packagingRequirements } = require('./production');
 const { httpError } = require('./stock');
+const { bestBeforeFor, applyBestBefore } = require('./bestBefore');
 
 const ROLES = ['Administrator', 'Production Operator', 'Quality Assurance (QA)', 'Shipping Clerk', 'View-Only Guest', 'Custom Staff'];
 const MENUS = ['dashboard', 'ingredients_hub', 'receiving', 'recipes', 'production', 'ready_to_ship', 'shipping', 'reports', 'wastage', 'recall', 'help'];
@@ -217,6 +218,10 @@ async function importPrototypeBackup(client, backup, userId) {
        counts ? 'Completed' : 'In Production', counts ? new Date() : null]
     );
     const id = rows[0].id;
+    // A BBD from our own export is kept only when it differs from the rule (it was typed).
+    const bbd = toIsoDate(raw.bestBeforeDate);
+    const { rows: [{ production_date: made }] } = await client.query('SELECT production_date FROM production_batches WHERE id = $1', [id]);
+    await applyBestBefore(client, id, bbd && bbd !== bestBeforeFor(made) ? bbd : undefined);
     if (counts) {
       await client.query(
         'INSERT INTO batch_packaging (batch_id, bags_575g, boxes_575g, bags_312g, boxes_312g) VALUES ($1,$2,$3,$4,$5)',

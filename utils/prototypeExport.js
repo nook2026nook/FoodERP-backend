@@ -122,6 +122,7 @@ function toPrototypeBackup(data) {
       id: b.id,
       batchNumber: b.batch_number,
       productionDate: isoDate(b.production_date),
+      bestBeforeDate: isoDate(b.best_before_date),
       bakingEmployees,
       employeeName: bakingEmployees.join(', '),
       recipeId: b.recipe_id,

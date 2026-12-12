@@ -3,6 +3,7 @@ const { api, pool, resetDb, userToken } = require('./helpers');
 const config = require('../config');
 const amazonClient = require('../utils/amazonClient');
 const { validateAsn } = require('../utils/amazonAsn');
+const { bestBeforeFor } = require('../utils/bestBefore');
 
 const auth = (token) => ({ Authorization: `Bearer ${token}` });
 let admin; let clerk;
@@ -96,8 +97,8 @@ const sentBody = (n) => JSON.parse(posts()[n][1].body);
 // --- fixtures ---------------------------------------------------------------------------------
 async function packedBatch(number, recipeId, date, boxes) {
   const { rows: [b] } = await pool.query(
-    `INSERT INTO production_batches (batch_number, recipe_id, production_date, bins_count, status, packaged_at)
-     VALUES ($1,$2,$3,2,'Released',NOW()) RETURNING id`, [number, recipeId, date]
+    `INSERT INTO production_batches (batch_number, recipe_id, production_date, best_before_date, bins_count, status, packaged_at)
+     VALUES ($1,$2,$3,$4,2,'Released',NOW()) RETURNING id`, [number, recipeId, date, bestBeforeFor(date)]
   );
   await pool.query('INSERT INTO batch_packaging (batch_id, boxes_575g, bags_575g) VALUES ($1,$2,0)', [b.id, boxes]);
   return b.id;
@@ -132,7 +133,7 @@ beforeAll(async () => {
   await resetDb();
   admin = await userToken('Administrator');
   clerk = await userToken('Shipping Clerk');
-  const honey = (await pool.query("INSERT INTO recipes (name, shelf_life_days) VALUES ('Honey Almond', 180) RETURNING id")).rows[0].id;
+  const honey = (await pool.query("INSERT INTO recipes (name) VALUES ('Honey Almond') RETURNING id")).rows[0].id;
   ids.b1 = await packedBatch('B-0901', honey, '2026-09-01', 20);
   ids.b2 = await packedBatch('B-1001', honey, '2026-10-01', 10);
   await pool.query(`INSERT INTO amazon_item_map (vendor_sku, recipe_id, format, unit_type) VALUES ('AMZB02', $1, '575g', 'box'), ('AMZB04', $1, '575g', 'bag')`, [honey]);
@@ -220,15 +221,15 @@ test('the preview of a ready shipment follows the model', async () => {
         dimensions: { length: '0.4', width: '0.3', height: '0.25', unitOfMeasure: 'Meter' },
         weight: { unitOfMeasure: 'Kg', value: '12.5' },
         items: [{ itemReference: '001', shippedQuantity: { amount: 2, unitOfMeasure: 'Cases', unitSize: 2 },
-          itemDetails: { purchaseOrderNumber: '71OEEW8K', lotNumber: 'B-0901', expiry: { expiryDate: '2027-02-28T00:00:00Z' } } }] },
+          itemDetails: { purchaseOrderNumber: '71OEEW8K', lotNumber: 'B-0901', expiry: { expiryDate: '2027-09-27T00:00:00Z' } } }] },
       { cartonIdentifiers: [{ containerIdentificationType: 'SSCC', containerIdentificationNumber: cartons[1].sscc }],
         cartonSequenceNumber: '002',
         weight: { unitOfMeasure: 'Kg', value: '9.25' },
         items: [
           { itemReference: '001', shippedQuantity: { amount: 1, unitOfMeasure: 'Cases', unitSize: 2 },
-            itemDetails: { purchaseOrderNumber: '71OEEW8K', lotNumber: 'B-1001', expiry: { expiryDate: '2027-03-30T00:00:00Z' } } },
+            itemDetails: { purchaseOrderNumber: '71OEEW8K', lotNumber: 'B-1001', expiry: { expiryDate: '2027-10-27T00:00:00Z' } } },
           { itemReference: '002', shippedQuantity: { amount: 10, unitOfMeasure: 'Eaches', unitSize: 1 },
-            itemDetails: { purchaseOrderNumber: '82PQRS9T', lotNumber: 'B-0901', expiry: { expiryDate: '2027-02-28T00:00:00Z' } } }
+            itemDetails: { purchaseOrderNumber: '82PQRS9T', lotNumber: 'B-0901', expiry: { expiryDate: '2027-09-27T00:00:00Z' } } }
         ] }
     ]
   });

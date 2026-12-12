@@ -150,7 +150,6 @@ router.put('/item-map', requireAdmin, async (req, res, next) => {
 // ---------------------------------------------------------------------------
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
 const uuid = z.string().uuid();
-const shelfLife = z.number().int().positive().max(3650);
 const createShipmentSchema = z.object({ po_numbers: z.array(poNumberSchema).min(1).max(50) });
 // Only these columns can be written by PUT /shipments/:id (zod drops any other key).
 const headerSchema = z.object({
@@ -161,6 +160,9 @@ const headerSchema = z.object({
   mode: z.enum(['SP', 'LTL']).optional(),
   total_weight_kg: z.number().nonnegative().nullable().optional(),
   total_volume: z.number().nonnegative().nullable().optional(),
+  // Shipment reference ID / BOL: the QuickBooks invoice number (e.g. 1529).
+  invoice_number: z.string().trim().max(100).nullable().optional(),
+  estimated_weight_lbs: z.number().nonnegative().max(99999999).nullable().optional(),
   notes: z.string().max(2000).nullable().optional()
 });
 const size = z.number().positive().nullable().optional();
@@ -173,20 +175,18 @@ const cartonsSchema = z.object({
       po_item_id: uuid,
       batch_id: uuid,
       quantity: z.number().int().positive(),            // in the PO item's ordered unit
-      expiry_date: day.nullable().optional()            // typed in: overrides the shelf-life expiry
+      expiry_date: day.nullable().optional()            // typed in: overrides the batch's best before date
     })).max(200)
   })).max(500)
 });
 const settingsSchema = z.object({
-  default_shelf_life_days: shelfLife.nullable().optional(),
   ship_from: z.string().trim().max(1000).nullable().optional(),
   // GS1 company prefix: 7-10 digits; with the extension digit and serial it makes the 18-digit SSCC.
   gs1_company_prefix: z.string().trim().regex(/^\d{7,10}$/, 'The GS1 company prefix is 7 to 10 digits').nullable().optional(),
   sscc_extension_digit: z.number().int().min(0).max(9).optional(),
   // Amazon party IDs (e.g. vendor code 9ZMS5, warehouse IDs): letters and digits.
   amazon_ship_from_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
-  amazon_selling_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
-  recipes: z.array(z.object({ id: uuid, shelf_life_days: shelfLife.nullable() })).max(500).optional()
+  amazon_selling_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional()
 });
 
 // GET /api/amazon/shipments?status=
@@ -324,11 +324,10 @@ for (const [action, move] of Object.entries(moves)) {
   });
 }
 
-// GET/PUT /api/amazon/settings (admin): default shelf life, ship-from, per-recipe shelf life.
+// GET/PUT /api/amazon/settings (admin): ship-from, GS1 prefix, party IDs. Expiry comes from the batch BBD.
 router.get('/settings', requireAdmin, async (req, res, next) => {
   try {
-    const { rows: recipes } = await req.db.query('SELECT id, name, shelf_life_days FROM recipes ORDER BY name');
-    res.json({ ...(await shipments.getSettings(req.db)), recipes });
+    res.json(await shipments.getSettings(req.db));
   } catch (e) { next(e); }
 });
 
@@ -340,8 +339,7 @@ router.put('/settings', requireAdmin, async (req, res, next) => {
       await shipments.saveSettings(client, d);
       await logAudit(client, req.user.id, 'UPDATE', 'amazon_settings', null, before, d, req.ip);
     });
-    const { rows: recipes } = await req.db.query('SELECT id, name, shelf_life_days FROM recipes ORDER BY name');
-    res.json({ ...(await shipments.getSettings(req.db)), recipes });
+    res.json(await shipments.getSettings(req.db));
   } catch (e) { handleError(e, res, next); }
 });
 
