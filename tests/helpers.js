@@ -8,7 +8,7 @@ const { resolveUserAllowedMenus } = require('../middleware/auth');
 
 const TABLES = [
   'amazon_carton_items', 'amazon_cartons', 'amazon_shipment_pos', 'amazon_shipments',
-  'amazon_po_items', 'amazon_purchase_orders', 'amazon_item_map', 'amazon_sync_log',
+  'amazon_po_items', 'amazon_purchase_orders', 'amazon_item_map', 'amazon_sync_log', 'amazon_fc_transit_days',
   'shipment_allocations', 'shipment_lines', 'shipments', 'inventory_adjustments',
   'batch_lot_allocations', 'batch_packaging', 'production_batches',
   'recipe_packaging_bom', 'recipe_items', 'qbo_item_map', 'recipes',

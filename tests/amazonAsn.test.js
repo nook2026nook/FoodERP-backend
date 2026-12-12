@@ -30,7 +30,8 @@ const ENUMS = {
   containerIdentificationType: ['SSCC', 'AMZNCC', 'GTIN', 'BPS', 'CID'],
   quantityUnit: ['Cases', 'Eaches'],
   weightUnit: ['G', 'Kg', 'Oz', 'Lb'],
-  dimensionUnit: ['In', 'Ft', 'Meter', 'Yard']
+  dimensionUnit: ['In', 'Ft', 'Meter', 'Yard'],
+  transportationMode: ['Road', 'Air', 'Ocean']
 };
 const DECIMAL = /^-?(0|([1-9]\d*))(\.\d+)?([eE][+-]?\d+)?$/; // the model's Decimal pattern
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
@@ -46,6 +47,10 @@ function checkAgainstModel(body) {
     expect(ENUMS.shipmentStructure).toContain(sc.shipmentStructure);
     expect(sc.shipmentConfirmationDate).toMatch(ISO);
     expect(sc.shippedDate).toMatch(ISO);
+    if (sc.estimatedDeliveryDate) expect(sc.estimatedDeliveryDate).toMatch(ISO);
+    expect(sc.transportationDetails.carrierScac).toMatch(/^[A-Z]{2,4}$/);
+    expect(ENUMS.transportationMode).toContain(sc.transportationDetails.transportationMode);
+    expect(Number.isInteger(sc.shipmentMeasurements.cartonCount)).toBe(true);
     const quantity = (q) => {
       hasAll(q, 'ItemQuantity');
       expect(Number.isInteger(q.amount)).toBe(true);
@@ -55,6 +60,7 @@ function checkAgainstModel(body) {
     const seqs = sc.shippedItems.map((i) => { hasAll(i, 'Item'); quantity(i.shippedQuantity); return i.itemSequenceNumber; });
     for (const c of sc.cartons) {
       hasAll(c, 'Carton');
+      if (sc.shipmentType === 'SmallParcel') expect(typeof c.trackingNumber).toBe('string'); // required for small parcel
       c.cartonIdentifiers.forEach((ci) => { hasAll(ci, 'ContainerIdentification'); expect(ENUMS.containerIdentificationType).toContain(ci.containerIdentificationType); });
       if (c.weight) { hasAll(c.weight, 'Weight'); expect(ENUMS.weightUnit).toContain(c.weight.unitOfMeasure); expect(c.weight.value).toMatch(DECIMAL); }
       if (c.dimensions) {
@@ -166,12 +172,17 @@ test('validation names every missing SSCC, lot, expiry, party and over-limit qua
     'Set the Amazon ship-from party ID (your warehouse ID at Amazon) in Amazon settings',
     'Set the Amazon selling party ID (vendor code) in Amazon settings: the POs do not show a single one',
     'The pickup date 2999-01-01 is in the future: send the ASN once the shipment has left',
+    'Set the carrier SCAC (UPS: UPSN)',
+    'Amazon needs the carrier reference (PRO) number: enter the tracking number of carton 1',
     'Carton 1 has no SSCC: mark the shipment ready to assign one',
+    'Carton 1 has no tracking number: small parcel ASNs need one per carton',
     'Carton 1, PO P1 item 1 has no lot number',
     'Carton 1, PO P1 item 1 has no expiry date',
     'Carton 2 has an invalid SSCC (106141410000000090)',
+    'Carton 2 has no tracking number: small parcel ASNs need one per carton',
     'PO P1 item 1: 5 shipped but only 3 left on the PO'
   ]);
+  expect(validateAsn({ ...s, mode: 'LTL', carrier_scac: 'ODFL' }, {})).toContain('LTL shipments need a BOL number: set the shipment reference (invoice #)');
   expect(validateAsn({ ...s, requested_pickup_date: null }, {})).toContain('Set the pickup date: Amazon needs the shipped date');
 });
 
@@ -194,7 +205,13 @@ test('a draft cannot be submitted; the preview says why and sends nothing', asyn
 });
 
 test('the preview of a ready shipment follows the model', async () => {
+  expect((await api().get(`/api/amazon/shipments/${ids.ship}/asn-preview`).set(auth(clerk))).body.problems)
+    .toContain('Carton 1 has no tracking number: small parcel ASNs need one per carton');
+  await api().put(`/api/amazon/shipments/${ids.ship}/tracking`).set(auth(clerk))
+    .send([{ carton_number: 1, tracking_number: '1Z999AA10123456784' }, { carton_number: 2, tracking_number: '1Z999AA10123456795' }]);
+  await api().put(`/api/amazon/shipments/${ids.ship}`).set(auth(clerk)).send({ invoice_number: '1529' });
   const res = await api().get(`/api/amazon/shipments/${ids.ship}/asn-preview`).set(auth(clerk));
+  if (process.env.PRINT_ASN) console.log(JSON.stringify(res.body.body, null, 2));
   expect(res.body.problems).toEqual([]);
   checkAgainstModel(res.body.body);
   const [sc] = res.body.body.shipmentConfirmations;
@@ -206,6 +223,8 @@ test('the preview of a ready shipment follows the model', async () => {
     shipmentStructure: 'LooseAssortmentCase',
     amazonReferenceNumber: '1234567890',
     shippedDate: `${yesterday}T12:00:00.000Z`,
+    transportationDetails: { carrierScac: 'UPSN', carrierShipmentReferenceNumber: '1Z999AA10123456784', transportationMode: 'Road', billOfLadingNumber: '1529' },
+    shipmentMeasurements: { cartonCount: 2 },
     sellingParty: { partyId: '9ZMS5' },
     shipFromParty: { partyId: 'NMWH1' },
     shipToParty: { partyId: 'YYZ4' },
@@ -218,12 +237,14 @@ test('the preview of a ready shipment follows the model', async () => {
     cartons: [
       { cartonIdentifiers: [{ containerIdentificationType: 'SSCC', containerIdentificationNumber: cartons[0].sscc }],
         cartonSequenceNumber: '001',
+        trackingNumber: '1Z999AA10123456784',
         dimensions: { length: '0.4', width: '0.3', height: '0.25', unitOfMeasure: 'Meter' },
         weight: { unitOfMeasure: 'Kg', value: '12.5' },
         items: [{ itemReference: '001', shippedQuantity: { amount: 2, unitOfMeasure: 'Cases', unitSize: 2 },
           itemDetails: { purchaseOrderNumber: '71OEEW8K', lotNumber: 'B-0901', expiry: { expiryDate: '2027-09-27T00:00:00Z' } } }] },
       { cartonIdentifiers: [{ containerIdentificationType: 'SSCC', containerIdentificationNumber: cartons[1].sscc }],
         cartonSequenceNumber: '002',
+        trackingNumber: '1Z999AA10123456795',
         weight: { unitOfMeasure: 'Kg', value: '9.25' },
         items: [
           { itemReference: '001', shippedQuantity: { amount: 1, unitOfMeasure: 'Cases', unitSize: 2 },
@@ -279,7 +300,7 @@ test('after a rejection: reopen, fix the header and carton weight (not the conte
   const cartons = (list) => api().put(`/api/amazon/shipments/${ids.ship}/cartons`).set(auth(clerk)).send({ cartons: list });
   const changed = plan(13);
   changed[1].items[1].quantity = 9;
-  expect((await cartons(changed)).body.error).toMatch(/only carton weights and dimensions can change/);
+  expect((await cartons(changed)).body.error).toMatch(/only carton weights, dimensions, tracking numbers and Amazon carton IDs can change/);
   const fixed = await cartons(plan(13));
   expect(fixed.status).toBe(200);
   expect(Number(fixed.body.cartons[0].weight_kg)).toBe(13);

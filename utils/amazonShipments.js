@@ -15,33 +15,45 @@ const { nextSscc, ssccSettings, PREFIX_KEY, EXTENSION_KEY } = require('./sscc');
 const SHIP_FROM_KEY = 'amazon_ship_from';
 const SHIP_FROM_PARTY_KEY = 'amazon_ship_from_party_id';
 const SELLING_PARTY_KEY = 'amazon_selling_party_id';
+const CARTON_ID_TYPE_KEY = 'amazon_carton_id_type';
+const CARTON_ID_TYPES = ['SSCC', 'AMZNCC'];
 const GRAMS_PER_LB = 453.59237;
 
 // Client: one Amazon unit = one single bag (so Amazon SKUs map to unit_type 'bag'); a case holds unit_size units.
 const stockUnitsPer = (item) => (item.ordered_unit === 'Cases' ? (item.ordered_unit_size || 1) : 1);
 /** The most that may ship for a PO item: the accepted quantity once Amazon sets it, else ordered. */
 const limitOf = (item) => item.accepted_qty ?? item.ordered_qty ?? 0;
+/** Carton size in the PO item's ordered unit: a Cases order ships one case per carton; Eaches fill units_per_case. */
+const cartonSizeOf = (item) => (item.ordered_unit === 'Cases' ? 1 : item.units_per_case || 12);
 const itemLabel = (i) => `PO ${i.po_number} item ${i.item_seq}${i.vendor_sku ? ` (${i.vendor_sku})` : ''}`;
 
 async function getSettings(db) {
-  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHIP_FROM_KEY, SHIP_FROM_PARTY_KEY, SELLING_PARTY_KEY]]);
+  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHIP_FROM_KEY, SHIP_FROM_PARTY_KEY, SELLING_PARTY_KEY, CARTON_ID_TYPE_KEY]]);
   const v = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   // Vendor codes seen on POs: the selling party used when the setting is empty.
   const { rows: parties } = await db.query(
     'SELECT DISTINCT selling_party_id FROM amazon_purchase_orders WHERE selling_party_id IS NOT NULL ORDER BY selling_party_id'
+  );
+  const { rows: transit } = await db.query('SELECT fc_code, days FROM amazon_fc_transit_days ORDER BY fc_code');
+  const { rows: fcs } = await db.query(
+    'SELECT DISTINCT ship_to_party_id FROM amazon_purchase_orders WHERE ship_to_party_id IS NOT NULL ORDER BY ship_to_party_id'
   );
   return {
     ship_from: v[SHIP_FROM_KEY] || null,
     ...(await ssccSettings(db)),
     amazon_ship_from_party_id: v[SHIP_FROM_PARTY_KEY] || null,
     amazon_selling_party_id: v[SELLING_PARTY_KEY] || null,
-    po_selling_party_ids: parties.map((p) => p.selling_party_id)
+    amazon_carton_id_type: CARTON_ID_TYPES.includes(v[CARTON_ID_TYPE_KEY]) ? v[CARTON_ID_TYPE_KEY] : 'SSCC',
+    fc_transit_days: transit,
+    po_selling_party_ids: parties.map((p) => p.selling_party_id),
+    po_fc_codes: fcs.map((f) => f.ship_to_party_id)
   };
 }
 
 async function saveSettings(db, {
   ship_from: shipFrom, gs1_company_prefix: prefix, sscc_extension_digit: ext,
-  amazon_ship_from_party_id: shipFromParty, amazon_selling_party_id: sellingParty
+  amazon_ship_from_party_id: shipFromParty, amazon_selling_party_id: sellingParty,
+  amazon_carton_id_type: cartonIdType, fc_transit_days: transitDays
 }) {
   const put = (key, value) => db.query(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
@@ -52,6 +64,14 @@ async function saveSettings(db, {
   if (ext !== undefined) await put(EXTENSION_KEY, String(ext));
   if (shipFromParty !== undefined) await put(SHIP_FROM_PARTY_KEY, shipFromParty || null);
   if (sellingParty !== undefined) await put(SELLING_PARTY_KEY, sellingParty || null);
+  if (cartonIdType !== undefined) await put(CARTON_ID_TYPE_KEY, cartonIdType);
+  // The list replaces the table: an FC left out has no transit days any more.
+  if (transitDays !== undefined) {
+    await db.query('DELETE FROM amazon_fc_transit_days');
+    for (const t of transitDays) {
+      await db.query('INSERT INTO amazon_fc_transit_days (fc_code, days) VALUES ($1, $2)', [t.fc_code, t.days]);
+    }
+  }
 }
 
 async function loadShipment(db, id, { lock = false } = {}) {
@@ -69,6 +89,7 @@ async function shipmentItems(db, shipmentId) {
   const { rows } = await db.query(
     `SELECT i.id, i.item_seq, i.asin, i.vendor_sku, i.ordered_qty, i.ordered_unit, i.ordered_unit_size, i.accepted_qty,
             i.recipe_id, i.format, i.unit_type, r.name AS recipe_name, p.po_number,
+            m.upc, COALESCE(m.units_per_case, 12) AS units_per_case,
             COALESCE((SELECT SUM(ci.quantity) FROM amazon_carton_items ci
                         JOIN amazon_cartons c ON c.id = ci.carton_id
                         JOIN amazon_shipments s ON s.id = c.amazon_shipment_id
@@ -77,6 +98,7 @@ async function shipmentItems(db, shipmentId) {
        JOIN amazon_purchase_orders p ON p.id = sp.po_id
        JOIN amazon_po_items i ON i.po_id = p.id
        LEFT JOIN recipes r ON r.id = i.recipe_id
+       LEFT JOIN amazon_item_map m ON m.vendor_sku = i.vendor_sku
       WHERE sp.amazon_shipment_id = $1
       ORDER BY p.po_number, length(i.item_seq), i.item_seq`, [shipmentId]
   );
@@ -117,6 +139,17 @@ async function updateHeader(client, id, fields) {
     await client.query(
       `UPDATE amazon_shipments SET ${cols.map((c, n) => `${c} = $${n + 2}`).join(', ')}, updated_at = NOW() WHERE id = $1`,
       [id, ...cols.map((c) => fields[c])]
+    );
+  }
+  // Estimated delivery follows the ship date by the FC's transit days, unless typed in (now, or
+  // before: a date that is not the old default is kept).
+  if (fields.requested_pickup_date && fields.estimated_delivery_date === undefined) {
+    await client.query(
+      `UPDATE amazon_shipments s SET estimated_delivery_date = s.requested_pickup_date + t.days
+         FROM amazon_fc_transit_days t
+        WHERE s.id = $1 AND t.fc_code = s.ship_to_party_id
+          AND (s.estimated_delivery_date IS NULL OR s.estimated_delivery_date = $2::date + t.days)`,
+      [id, s.requested_pickup_date]
     );
   }
   // The ERP shipment ships on the pickup date and carries the invoice number.
@@ -225,6 +258,18 @@ async function checkPlan(client, shipmentId, cartons) {
   return cartons;
 }
 
+// A field left out of a carton keeps its saved value; null clears it.
+const keep = (sent, saved) => (sent === undefined ? saved ?? null : sent);
+
+/** Tracking numbers and Amazon carton IDs must not repeat within a shipment. */
+function checkCartonCodes(cartons) {
+  for (const field of ['tracking_number', 'amazon_carton_id']) {
+    const codes = cartons.map((c) => c[field]).filter(Boolean);
+    const twice = codes.find((code, i) => codes.indexOf(code) !== i);
+    if (twice) throw httpError(400, `${field === 'tracking_number' ? 'Tracking number' : 'Amazon carton ID'} ${twice} is on more than one carton`);
+  }
+}
+
 const contentsKey = (items) => items.map((l) => `${l.po_item_id}|${l.batch_id}|${l.quantity}`).sort().join(',');
 
 /**
@@ -237,13 +282,15 @@ async function saveMeasurements(client, id, cartons) {
   const same = saved.length === cartons.length
     && saved.every((c) => byNumber.has(c.carton_number) && contentsKey(c.items) === contentsKey(byNumber.get(c.carton_number).items));
   if (!same) {
-    throw httpError(409, 'The shipment is ready: only carton weights and dimensions can change. Move it back to draft to change the contents');
+    throw httpError(409, 'The shipment is ready: only carton weights, dimensions, tracking numbers and Amazon carton IDs can change. Move it back to draft to change the contents');
   }
   for (const c of saved) {
     const n = byNumber.get(c.carton_number);
     await client.query(
-      'UPDATE amazon_cartons SET weight_kg = $2, length_cm = $3, width_cm = $4, height_cm = $5 WHERE id = $1',
-      [c.id, n.weight_kg ?? null, n.length_cm ?? null, n.width_cm ?? null, n.height_cm ?? null]
+      `UPDATE amazon_cartons SET weight_kg = $2, length_cm = $3, width_cm = $4, height_cm = $5,
+              tracking_number = $6, amazon_carton_id = $7 WHERE id = $1`,
+      [c.id, n.weight_kg ?? null, n.length_cm ?? null, n.width_cm ?? null, n.height_cm ?? null,
+        keep(n.tracking_number, c.tracking_number), keep(n.amazon_carton_id, c.amazon_carton_id)]
     );
   }
   await client.query('UPDATE amazon_shipments SET updated_at = NOW() WHERE id = $1', [id]);
@@ -253,19 +300,29 @@ async function saveMeasurements(client, id, cartons) {
 async function saveCartons(client, id, cartons) {
   const s = await loadShipment(client, id, { lock: true });
   requireStatus(s, ['draft', 'ready'], 'change cartons');
-  if (s.status === 'ready') return saveMeasurements(client, id, cartons);
+  if (s.status === 'ready') {
+    await saveMeasurements(client, id, cartons);
+    return checkCartonCodes(await savedPlan(client, id));
+  }
   await checkPlan(client, id, cartons);
-  // A carton that was ready before keeps its SSCC (its label may already be printed).
+  // A carton that was ready before keeps its SSCC (its label may already be printed), and its codes unless sent.
   const { rows: issued } = await client.query(
-    'SELECT carton_number, sscc FROM amazon_cartons WHERE amazon_shipment_id = $1 AND sscc IS NOT NULL', [id]
+    'SELECT carton_number, sscc, tracking_number, amazon_carton_id FROM amazon_cartons WHERE amazon_shipment_id = $1', [id]
   );
-  const ssccByNumber = new Map(issued.map((r) => [r.carton_number, r.sscc]));
+  const before = new Map(issued.map((r) => [r.carton_number, r]));
+  for (const c of cartons) {
+    const old = before.get(c.carton_number) || {};
+    c.tracking_number = keep(c.tracking_number, old.tracking_number);
+    c.amazon_carton_id = keep(c.amazon_carton_id, old.amazon_carton_id);
+  }
+  checkCartonCodes(cartons);
   await client.query('DELETE FROM amazon_cartons WHERE amazon_shipment_id = $1', [id]);
   for (const c of cartons) {
     const { rows: [carton] } = await client.query(
-      `INSERT INTO amazon_cartons (amazon_shipment_id, carton_number, sscc, weight_kg, length_cm, width_cm, height_cm)
-       VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-      [id, c.carton_number, ssccByNumber.get(c.carton_number) || null, c.weight_kg ?? null, c.length_cm ?? null, c.width_cm ?? null, c.height_cm ?? null]
+      `INSERT INTO amazon_cartons (amazon_shipment_id, carton_number, sscc, weight_kg, length_cm, width_cm, height_cm, tracking_number, amazon_carton_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+      [id, c.carton_number, before.get(c.carton_number)?.sscc || null, c.weight_kg ?? null, c.length_cm ?? null, c.width_cm ?? null,
+        c.height_cm ?? null, c.tracking_number, c.amazon_carton_id]
     );
     for (const l of c.items) {
       await client.query(
@@ -308,10 +365,11 @@ async function markReady(client, id, userId) {
   for (const l of lines) {
     await client.query('UPDATE amazon_carton_items SET expiry_date = $2, expiry_source = $3 WHERE id = $1', [l.id, l.expiry_date, l.expiry_source]);
   }
-  // Every carton gets an SSCC once; numbers already issued are kept, never reused.
-  const { rows: unlabelled } = await client.query(
+  // SSCC mode: every carton gets an SSCC once; numbers already issued are kept, never reused.
+  // AMZNCC mode: Amazon's carton codes are typed or imported per carton instead.
+  const unlabelled = (await getSettings(client)).amazon_carton_id_type === 'SSCC' ? (await client.query(
     'SELECT id FROM amazon_cartons WHERE amazon_shipment_id = $1 AND sscc IS NULL ORDER BY carton_number', [id]
-  );
+  )).rows : [];
   for (const c of unlabelled) {
     await client.query('UPDATE amazon_cartons SET sscc = $2 WHERE id = $1', [c.id, await nextSscc(client)]);
   }
@@ -395,11 +453,12 @@ async function getShipment(db, id) {
   );
   const { rows: cartons } = await db.query('SELECT * FROM amazon_cartons WHERE amazon_shipment_id = $1 ORDER BY carton_number', [id]);
   const { rows: lines } = await db.query(
-    `SELECT ci.*, p.po_number, i.item_seq, i.asin, i.vendor_sku, i.ordered_unit
+    `SELECT ci.*, p.po_number, i.item_seq, i.asin, i.vendor_sku, i.ordered_unit, i.ordered_unit_size, m.upc
        FROM amazon_carton_items ci
        JOIN amazon_cartons c ON c.id = ci.carton_id
        JOIN amazon_po_items i ON i.id = ci.po_item_id
        JOIN amazon_purchase_orders p ON p.id = i.po_id
+       LEFT JOIN amazon_item_map m ON m.vendor_sku = i.vendor_sku
       WHERE c.amazon_shipment_id = $1
       ORDER BY p.po_number, length(i.item_seq), i.item_seq`, [id]
   );
@@ -423,7 +482,7 @@ async function batchSuggestions(db, id) {
   await loadShipment(db, id);
   const out = [];
   for (const item of await shipmentItems(db, id)) {
-    const entry = { po_item_id: item.id, po_number: item.po_number, item_seq: item.item_seq, vendor_sku: item.vendor_sku, mapped: Boolean(item.recipe_id && item.format && item.unit_type), batches: [] };
+    const entry = { po_item_id: item.id, po_number: item.po_number, item_seq: item.item_seq, vendor_sku: item.vendor_sku, upc: item.upc, carton_size: cartonSizeOf(item), mapped: Boolean(item.recipe_id && item.format && item.unit_type), batches: [] };
     if (entry.mapped) {
       const per = stockUnitsPer(item);
       for (const b of await shippableStock(db, item.recipe_id, item.format)) {
@@ -442,7 +501,100 @@ async function batchSuggestions(db, id) {
   return out;
 }
 
+const TRACKING_STATUSES = ['ready', 'asn_submitted', 'asn_accepted', 'asn_rejected'];
+
+/**
+ * Tracking numbers (and, optionally, Amazon carton IDs) by carton number, in ready or later.
+ * entries: [{ carton_number, tracking_number?, amazon_carton_id? }]; a field left out is not changed.
+ */
+async function setCartonCodes(client, id, entries) {
+  const s = await loadShipment(client, id, { lock: true });
+  requireStatus(s, TRACKING_STATUSES, 'set tracking numbers');
+  const { rows: saved } = await client.query('SELECT * FROM amazon_cartons WHERE amazon_shipment_id = $1', [id]);
+  const byNumber = new Map(saved.map((c) => [c.carton_number, c]));
+  const missing = entries.filter((e) => !byNumber.has(e.carton_number)).map((e) => e.carton_number);
+  if (missing.length) throw httpError(400, `No carton ${missing.join(', ')} on this shipment`);
+  for (const e of entries) {
+    const c = byNumber.get(e.carton_number);
+    c.tracking_number = keep(e.tracking_number, c.tracking_number);
+    c.amazon_carton_id = keep(e.amazon_carton_id, c.amazon_carton_id);
+  }
+  checkCartonCodes(saved);
+  for (const e of entries) {
+    const c = byNumber.get(e.carton_number);
+    await client.query('UPDATE amazon_cartons SET tracking_number = $2, amazon_carton_id = $3 WHERE id = $1', [c.id, c.tracking_number, c.amazon_carton_id]);
+  }
+  await client.query('UPDATE amazon_shipments SET updated_at = NOW() WHERE id = $1', [id]);
+}
+
+/**
+ * Case pack from stock, oldest batch first (FIFO): per PO item, full cartons of its carton size and
+ * one partial carton for the rest, one SKU per carton. A carton takes two batches only when the
+ * older one runs out mid-carton. Replaces the draft's plan; returns notes on splits and shortages.
+ */
+async function autoPack(client, id) {
+  const s = await loadShipment(client, id, { lock: true });
+  requireStatus(s, ['draft'], 'auto-pack the cartons');
+  const notes = [];
+  const cartons = [];
+  const left = new Map(); // batch|format -> { boxes, bags } not yet packed, shared by PO items of one product
+  for (const item of await shipmentItems(client, id)) {
+    let toShip = limitOf(item) - item.in_other_shipments;
+    if (toShip <= 0) continue;
+    const label = itemLabel(item);
+    if (!item.recipe_id || !item.format || !item.unit_type) {
+      notes.push(`${label} is not mapped to a product: not packed`);
+      continue;
+    }
+    const per = stockUnitsPer(item);
+    const batches = (await shippableStock(client, item.recipe_id, item.format)).map((b) => {
+      const key = `${b.batch_id}|${item.format}`;
+      if (!left.has(key)) left.set(key, { boxes: b.boxes_on_hand, bags: b.bags_on_hand });
+      return { ...b, stock: left.get(key) };
+    });
+    const available = ({ stock }) => Math.floor((item.unit_type === 'box' ? stock.boxes : stock.bags + stock.boxes * BAGS_PER_BOX) / per);
+    // Bags come from loose bags first, then from opening boxes (as checkPlan counts them).
+    const take = ({ stock }, qty) => {
+      const units = qty * per;
+      if (item.unit_type === 'box') { stock.boxes -= units; return; }
+      const fromBoxes = Math.max(0, units - stock.bags);
+      const opened = Math.ceil(fromBoxes / BAGS_PER_BOX);
+      stock.boxes -= opened;
+      stock.bags += opened * BAGS_PER_BOX - units;
+    };
+    while (toShip > 0) {
+      const want = Math.min(cartonSizeOf(item), toShip);
+      const lines = [];
+      let need = want;
+      for (const b of batches) {
+        const qty = Math.min(need, available(b));
+        if (qty <= 0) continue;
+        take(b, qty);
+        lines.push({ po_item_id: item.id, batch_id: b.batch_id, quantity: qty, batch_number: b.batch_number });
+        need -= qty;
+        if (!need) break;
+      }
+      if (lines.length) {
+        const number = cartons.length + 1;
+        cartons.push({ carton_number: number, tracking_number: null, amazon_carton_id: null, items: lines.map(({ batch_number: _, ...l }) => l) });
+        if (lines.length > 1) {
+          notes.push(`Carton ${number} (${label}) is split across batches ${lines.map((l) => `${l.batch_number} (${l.quantity})`).join(' + ')}: batch ${lines[0].batch_number} had too little left for a whole carton`);
+        }
+      }
+      if (need) {
+        notes.push(`${label}: ${toShip - (want - need)} not packed, no released stock left`);
+        break;
+      }
+      toShip -= want;
+    }
+  }
+  if (!cartons.length) throw httpError(409, `Nothing to pack${notes.length ? `: ${notes.join('; ')}` : ': every PO item is already planned in other shipments'}`);
+  await saveCartons(client, id, cartons);
+  return { cartons: cartons.length, notes };
+}
+
 module.exports = {
   getSettings, saveSettings, createShipment, updateHeader, saveCartons, markReady, backToDraft, reopenRejected,
-  cancelShipment, getShipment, batchSuggestions, loadShipment, requireStatus, netWeightLbs
+  cancelShipment, getShipment, batchSuggestions, loadShipment, requireStatus, netWeightLbs, autoPack, setCartonCodes,
+  cartonSizeOf, CARTON_ID_TYPES
 };

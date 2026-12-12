@@ -19,11 +19,19 @@ const seq3 = (n) => String(n).padStart(3, '0');                 // "001": the mo
 const decimal = (v) => String(Number(Number(v).toFixed(6)));     // the model's Decimal is a string
 const cmToMeter = (cm) => decimal(Number(cm) / 100);             // Dimensions allow In|Ft|Meter|Yard, not cm
 const dateTime = (day) => `${day}T00:00:00Z`;
+const noon = (day) => `${day}T12:00:00Z`;
 const shipmentIdentifier = (s) => `NM-${s.id.slice(0, 8).toUpperCase()}`;
 const todayUtc = () => new Date().toISOString().slice(0, 10);
 
 /** shippedDate must not be in the future: noon UTC on the pickup day, or now when that is still ahead. */
 const shippedDateOf = (day, now) => new Date(Math.min(Date.parse(`${day}T12:00:00Z`), now.getTime())).toISOString();
+
+/**
+ * The carrier's shipment reference (PRO), mandatory for US/CA/MX. For a small parcel shipment
+ * it is the first carton's tracking number (UPS: the lead package of the shipment).
+ */
+const proNumberOf = (s) => s.cartons[0]?.tracking_number || null;
+const isSmallParcel = (s) => s.mode !== 'LTL';
 
 function sellingPartyOf(s, settings) {
   if (settings.amazon_selling_party_id) return settings.amazon_selling_party_id;
@@ -36,6 +44,9 @@ function sellingPartyOf(s, settings) {
  * Fields that are not known are left out rather than sent empty.
  */
 function buildShipmentConfirmation(s, settings, now = new Date()) {
+  const idType = settings.amazon_carton_id_type || 'SSCC';
+  const cartonId = (c) => (idType === 'AMZNCC' ? c.amazon_carton_id : c.sscc);
+  const pro = proNumberOf(s);
   const itemsById = new Map(s.items.map((i) => [i.id, i]));
   const shipped = s.items.filter((i) => i.planned > 0);
   const refOf = new Map(shipped.map((i, n) => [i.id, seq3(n + 1)]));
@@ -50,14 +61,26 @@ function buildShipmentConfirmation(s, settings, now = new Date()) {
   const confirmation = {
     shipmentIdentifier: shipmentIdentifier(s),
     shipmentConfirmationType: s.asn_transaction_id ? 'Replace' : 'Original',
-    shipmentType: s.mode === 'LTL' ? 'LessThanTruckLoad' : 'SmallParcel',
+    shipmentType: isSmallParcel(s) ? 'SmallParcel' : 'LessThanTruckLoad',
     shipmentStructure: singleProduct ? 'LooseStandardCase' : 'LooseAssortmentCase',
     ...(s.arn ? { amazonReferenceNumber: s.arn } : {}),
     shipmentConfirmationDate: now.toISOString(),
     ...(s.requested_pickup_date ? { shippedDate: shippedDateOf(s.requested_pickup_date, now) } : {}),
+    ...(s.estimated_delivery_date ? { estimatedDeliveryDate: noon(s.estimated_delivery_date) } : {}),
+    transportationDetails: {
+      carrierScac: s.carrier_scac || 'UPSN',
+      ...(pro ? { carrierShipmentReferenceNumber: pro } : {}),
+      transportationMode: 'Road',
+      // Shipment reference ID / BOL in Vendor Central = the QuickBooks invoice number.
+      ...(s.invoice_number ? { billOfLadingNumber: s.invoice_number } : {})
+    },
     sellingParty: { partyId: sellingPartyOf(s, settings) || '' },
     shipFromParty: { partyId: settings.amazon_ship_from_party_id || '' },
     shipToParty: { partyId: s.ship_to_party_id },
+    shipmentMeasurements: {
+      ...(s.estimated_weight_lbs != null ? { grossShipmentWeight: { unitOfMeasure: 'Lb', value: decimal(s.estimated_weight_lbs) } } : {}),
+      cartonCount: s.cartons.length // not palletized
+    },
     shippedItems: shipped.map((i) => ({
       itemSequenceNumber: refOf.get(i.id),
       ...(i.asin ? { amazonProductIdentifier: i.asin } : {}),
@@ -66,8 +89,9 @@ function buildShipmentConfirmation(s, settings, now = new Date()) {
       itemDetails: { purchaseOrderNumber: i.po_number }
     })),
     cartons: s.cartons.map((c) => ({
-      ...(c.sscc ? { cartonIdentifiers: [{ containerIdentificationType: 'SSCC', containerIdentificationNumber: c.sscc }] } : {}),
+      ...(cartonId(c) ? { cartonIdentifiers: [{ containerIdentificationType: idType, containerIdentificationNumber: cartonId(c) }] } : {}),
       cartonSequenceNumber: seq3(c.carton_number),
+      ...(c.tracking_number ? { trackingNumber: c.tracking_number } : {}),
       ...(c.length_cm != null && c.width_cm != null && c.height_cm != null ? {
         dimensions: { length: cmToMeter(c.length_cm), width: cmToMeter(c.width_cm), height: cmToMeter(c.height_cm), unitOfMeasure: 'Meter' }
       } : {}),
@@ -97,10 +121,23 @@ function validateAsn(s, settings) {
   else if (s.requested_pickup_date > todayUtc()) {
     problems.push(`The pickup date ${s.requested_pickup_date} is in the future: send the ASN once the shipment has left`);
   }
+  if (s.estimated_delivery_date && s.requested_pickup_date && s.estimated_delivery_date < s.requested_pickup_date) {
+    problems.push(`The estimated delivery date ${s.estimated_delivery_date} is before the pickup date ${s.requested_pickup_date}`);
+  }
   if (!s.cartons.length) problems.push('The shipment has no cartons');
+  // Mandatory for US, CA and MX shipment confirmations (model: TransportationDetailsForShipmentConfirmation).
+  if (!s.carrier_scac) problems.push('Set the carrier SCAC (UPS: UPSN)');
+  if (s.cartons.length && !proNumberOf(s)) {
+    problems.push('Amazon needs the carrier reference (PRO) number: enter the tracking number of carton 1');
+  }
+  if (!isSmallParcel(s) && !s.invoice_number) problems.push('LTL shipments need a BOL number: set the shipment reference (invoice #)');
+  const amzncc = settings.amazon_carton_id_type === 'AMZNCC';
   for (const c of s.cartons) {
-    if (!c.sscc) problems.push(`Carton ${c.carton_number} has no SSCC: mark the shipment ready to assign one`);
+    if (amzncc) {
+      if (!c.amazon_carton_id) problems.push(`Carton ${c.carton_number} has no Amazon carton ID (AMZNCC): type or import it from Amazon's labels`);
+    } else if (!c.sscc) problems.push(`Carton ${c.carton_number} has no SSCC: mark the shipment ready to assign one`);
     else if (!isValidSscc(c.sscc)) problems.push(`Carton ${c.carton_number} has an invalid SSCC (${c.sscc})`);
+    if (isSmallParcel(s) && !c.tracking_number) problems.push(`Carton ${c.carton_number} has no tracking number: small parcel ASNs need one per carton`);
     for (const l of c.items) {
       const what = `Carton ${c.carton_number}, PO ${l.po_number} item ${l.item_seq}`;
       if (!l.lot_number) problems.push(`${what} has no lot number`);

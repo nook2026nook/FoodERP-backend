@@ -21,6 +21,7 @@ const PATTERNS = [
   '214121', '412121', '111143', '111341', '131141', '114113', '114311', '411113', '411311', '113141',
   '114131', '311141', '411131', '211412', '211214', '211232', '2331112'
 ];
+const START_B = 104;
 const START_C = 105;
 const FNC1 = 102;
 const STOP = 106;
@@ -48,17 +49,35 @@ function barsFor(values) {
   return { bars, width: x + QUIET_MODULES };
 }
 
+/** Symbol values for Code 128 set B (printable ASCII), e.g. an Amazon AMZNCC carton code. */
+function code128BValues(text) {
+  if (!/^[\x20-\x7e]+$/.test(text)) throw new Error('Code 128 set B takes printable ASCII only');
+  const data = [...text].map((c) => c.charCodeAt(0) - 32);
+  const check = data.reduce((sum, v, i) => sum + v * (i + 1), START_B) % 103;
+  return [START_B, ...data, check, STOP];
+}
+
+function svgFor(values, label, moduleMm, heightMm) {
+  const { bars, width } = barsFor(values);
+  const rects = bars.map(([x, w]) => `<rect x="${x}" y="0" width="${w}" height="100"/>`).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 100" width="${(width * moduleMm).toFixed(2)}mm" `
+    + `height="${heightMm}mm" preserveAspectRatio="none" shape-rendering="crispEdges" role="img" aria-label="${label}">`
+    + `<rect width="${width}" height="100" fill="#fff"/><g fill="#000">${rects}</g></svg>`;
+}
+
 /**
  * SVG for GS1-128 "(00)" + SSCC. moduleMm is the X-dimension (GS1 logistics labels: 0.495-1.016 mm),
  * heightMm the bar height (at least 31.75 mm for logistics labels).
  */
 function ssccBarcodeSvg(sscc, { moduleMm = 0.5, heightMm = 32 } = {}) {
   if (!/^\d{18}$/.test(sscc)) throw new Error('An SSCC has 18 digits');
-  const { bars, width } = barsFor(gs1128Values(`00${sscc}`));
-  const rects = bars.map(([x, w]) => `<rect x="${x}" y="0" width="${w}" height="100"/>`).join('');
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 100" width="${(width * moduleMm).toFixed(2)}mm" `
-    + `height="${heightMm}mm" preserveAspectRatio="none" shape-rendering="crispEdges" role="img" aria-label="SSCC ${sscc}">`
-    + `<rect width="${width}" height="100" fill="#fff"/><g fill="#000">${rects}</g></svg>`;
+  return svgFor(gs1128Values(`00${sscc}`), `SSCC ${sscc}`, moduleMm, heightMm);
 }
 
-module.exports = { PATTERNS, gs1128Values, barsFor, ssccBarcodeSvg };
+/** SVG for an Amazon carton code (AMZNCC...), Code 128 set B; letters and digits only. */
+function amazonCartonIdSvg(id, { moduleMm = 0.4, heightMm = 25 } = {}) {
+  if (!/^[A-Z0-9]+$/.test(id)) throw new Error('An Amazon carton ID is letters and digits');
+  return svgFor(code128BValues(id), `Carton ID ${id}`, moduleMm, heightMm);
+}
+
+module.exports = { PATTERNS, gs1128Values, code128BValues, barsFor, ssccBarcodeSvg, amazonCartonIdSvg };

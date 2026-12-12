@@ -8,6 +8,7 @@ const shipments = require('../utils/amazonShipments');
 const { labelsHtml } = require('../utils/amazonLabels');
 const asn = require('../utils/amazonAsn');
 const { withTransaction } = require('../db');
+const { gs1CheckDigit } = require('../utils/sscc');
 
 const router = express.Router();
 router.use(authenticate, requireMenuAccess('shipping'));
@@ -16,6 +17,7 @@ function handleError(e, res, next) {
   if (e instanceof z.ZodError) return res.status(400).json({ error: 'Invalid input', details: e.errors });
   if (e.status) return res.status(e.status).json({ error: e.message, ...(e.details ? { details: e.details } : {}) });
   if (e.code === '23503') return res.status(400).json({ error: 'Recipe not found' });
+  if (e.constraint === 'uq_amazon_cartons_amazon_carton_id') return res.status(409).json({ error: 'That Amazon carton ID is already on another carton' });
   return next(e);
 }
 
@@ -32,7 +34,10 @@ const itemMapSchema = z.object({
   recipe_id: z.string().uuid(),
   format: z.enum(['575g', '312g']),
   unit_type: z.enum(['box', 'bag']),
-  units_per_case: z.number().int().positive().nullable().optional(),
+  // UPC-A: 12 digits, the last one the GS1 check digit.
+  upc: z.string().trim().regex(/^\d{12}$/, 'A UPC is 12 digits')
+    .refine((u) => gs1CheckDigit(u.slice(0, 11)) === Number(u[11]), 'The UPC check digit is wrong').nullable().optional(),
+  units_per_case: z.number().int().positive().max(1000).nullish().transform((v) => v ?? 12),
   notes: z.string().max(1000).nullable().optional()
 });
 
@@ -102,8 +107,9 @@ router.get('/purchase-orders/:poNumber', async (req, res, next) => {
     const { rows: items } = await req.db.query(
       `SELECT i.id, i.item_seq, i.asin, i.vendor_sku, i.external_id, i.ordered_qty, i.ordered_unit,
               i.ordered_unit_size, i.accepted_qty, i.net_cost, i.currency,
-              i.recipe_id, r.name AS recipe_name, i.format, i.unit_type
+              i.recipe_id, r.name AS recipe_name, i.format, i.unit_type, m.upc, m.units_per_case
          FROM amazon_po_items i LEFT JOIN recipes r ON r.id = i.recipe_id
+         LEFT JOIN amazon_item_map m ON m.vendor_sku = i.vendor_sku
         WHERE i.po_id = $1
         ORDER BY i.item_seq`, [po.id]
     );
@@ -128,13 +134,13 @@ router.put('/item-map', requireAdmin, async (req, res, next) => {
     const d = itemMapSchema.parse(req.body);
     const { rows: [before] } = await req.db.query('SELECT * FROM amazon_item_map WHERE vendor_sku = $1', [d.vendor_sku]);
     const { rows: [mapping] } = await req.db.query(
-      `INSERT INTO amazon_item_map (vendor_sku, asin, recipe_id, format, unit_type, units_per_case, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)
+      `INSERT INTO amazon_item_map (vendor_sku, asin, recipe_id, format, unit_type, units_per_case, upc, notes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
        ON CONFLICT (vendor_sku) DO UPDATE SET asin = EXCLUDED.asin, recipe_id = EXCLUDED.recipe_id,
          format = EXCLUDED.format, unit_type = EXCLUDED.unit_type, units_per_case = EXCLUDED.units_per_case,
-         notes = EXCLUDED.notes, updated_at = NOW()
+         upc = EXCLUDED.upc, notes = EXCLUDED.notes, updated_at = NOW()
        RETURNING *`,
-      [d.vendor_sku, d.asin ?? null, d.recipe_id, d.format, d.unit_type, d.units_per_case ?? null, d.notes ?? null]
+      [d.vendor_sku, d.asin ?? null, d.recipe_id, d.format, d.unit_type, d.units_per_case, d.upc ?? null, d.notes ?? null]
     );
     const { rowCount: applied } = await req.db.query(
       'UPDATE amazon_po_items SET recipe_id = $2, format = $3, unit_type = $4 WHERE vendor_sku = $1',
@@ -156,7 +162,10 @@ const headerSchema = z.object({
   arn: z.string().trim().max(50).nullable().optional(),
   ship_from: z.string().trim().max(1000).nullable().optional(),
   requested_pickup_date: day.nullable().optional(),
+  estimated_delivery_date: day.nullable().optional(),
   carrier: z.string().trim().max(100).nullable().optional(),
+  // Standard Carrier Alpha Code, 2-4 letters; UPS = UPSN.
+  carrier_scac: z.string().trim().toUpperCase().regex(/^[A-Z]{2,4}$/, 'A SCAC is 2 to 4 letters').optional(),
   mode: z.enum(['SP', 'LTL']).optional(),
   total_weight_kg: z.number().nonnegative().nullable().optional(),
   total_volume: z.number().nonnegative().nullable().optional(),
@@ -166,9 +175,17 @@ const headerSchema = z.object({
   notes: z.string().max(2000).nullable().optional()
 });
 const size = z.number().positive().nullable().optional();
+// Carrier tracking number (UPS: 1Z + 16 letters/digits); spaces dropped, upper case.
+const trackingNumber = z.string().transform((v) => v.replace(/\s+/g, '').toUpperCase())
+  .pipe(z.string().regex(/^[A-Z0-9]{6,40}$/, 'A tracking number is 6 to 40 letters and digits')).nullable().optional();
+// Amazon's own carton code (containerIdentificationType AMZNCC), printed under its Code 128 barcode.
+const amazonCartonId = z.string().transform((v) => v.trim().toUpperCase())
+  .pipe(z.string().regex(/^AMZNCC[A-Z0-9]{1,44}$/, 'An Amazon carton ID starts with AMZNCC, then letters and digits')).nullable().optional();
 const cartonsSchema = z.object({
   cartons: z.array(z.object({
     carton_number: z.number().int().positive(),
+    tracking_number: trackingNumber,
+    amazon_carton_id: amazonCartonId,
     weight_kg: z.number().nonnegative().nullable().optional(),
     length_cm: size, width_cm: size, height_cm: size,
     items: z.array(z.object({
@@ -186,8 +203,19 @@ const settingsSchema = z.object({
   sscc_extension_digit: z.number().int().min(0).max(9).optional(),
   // Amazon party IDs (e.g. vendor code 9ZMS5, warehouse IDs): letters and digits.
   amazon_ship_from_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
-  amazon_selling_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional()
+  amazon_selling_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
+  amazon_carton_id_type: z.enum(shipments.CARTON_ID_TYPES).optional(),
+  // Replaces the whole list: transit days from us to each FC (estimated delivery = ship date + days).
+  fc_transit_days: z.array(z.object({
+    fc_code: z.string().trim().toUpperCase().regex(/^[A-Z0-9]{2,20}$/, 'FC codes are letters and digits'),
+    days: z.number().int().min(0).max(60)
+  })).max(500).refine((l) => new Set(l.map((t) => t.fc_code)).size === l.length, 'Each FC once').optional()
 });
+const trackingSchema = z.array(z.object({
+  carton_number: z.number().int().positive(),
+  tracking_number: trackingNumber,
+  amazon_carton_id: amazonCartonId
+})).min(1).max(500);
 
 // GET /api/amazon/shipments?status=
 router.get('/shipments', async (req, res, next) => {
@@ -257,6 +285,38 @@ router.put('/shipments/:id/cartons', requireEdit('shipping'), async (req, res, n
       await shipments.saveCartons(client, id, d.cartons);
       const after = await shipments.getShipment(client, id);
       await logAudit(client, req.user.id, 'UPDATE_CARTONS', 'amazon_shipment', id, before.cartons, after.cartons, req.ip);
+      return after;
+    });
+    res.json(saved);
+  } catch (e) { handleError(e, res, next); }
+});
+
+// POST /api/amazon/shipments/:id/auto-pack: replace a draft's plan with single-SKU cartons from FIFO batches.
+router.post('/shipments/:id/auto-pack', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const id = uuid.parse(req.params.id);
+    const saved = await withTransaction(async (client) => {
+      const before = await shipments.getShipment(client, id);
+      const result = await shipments.autoPack(client, id);
+      const after = await shipments.getShipment(client, id);
+      await logAudit(client, req.user.id, 'AMAZON_AUTO_PACK', 'amazon_shipment', id, before.cartons, { cartons: after.cartons, notes: result.notes }, req.ip);
+      return { ...after, auto_pack: result };
+    });
+    res.json(saved);
+  } catch (e) { handleError(e, res, next); }
+});
+
+// PUT /api/amazon/shipments/:id/tracking [{ carton_number, tracking_number?, amazon_carton_id? }]: ready or later.
+router.put('/shipments/:id/tracking', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const id = uuid.parse(req.params.id);
+    const d = trackingSchema.parse(req.body);
+    const saved = await withTransaction(async (client) => {
+      const before = await shipments.getShipment(client, id);
+      await shipments.setCartonCodes(client, id, d);
+      const after = await shipments.getShipment(client, id);
+      const codes = (s) => s.cartons.map((c) => ({ carton_number: c.carton_number, tracking_number: c.tracking_number, amazon_carton_id: c.amazon_carton_id }));
+      await logAudit(client, req.user.id, 'UPDATE_TRACKING', 'amazon_shipment', id, codes(before), codes(after), req.ip);
       return after;
     });
     res.json(saved);
