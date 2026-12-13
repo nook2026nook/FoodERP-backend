@@ -19,8 +19,28 @@ const CARTON_ID_TYPE_KEY = 'amazon_carton_id_type';
 const CARTON_ID_TYPES = ['SSCC', 'AMZNCC'];
 const GRAMS_PER_LB = 453.59237;
 
-// Client: one Amazon unit = one single bag (so Amazon SKUs map to unit_type 'bag'); a case holds unit_size units.
+// Client: one Amazon unit = one single bag; an Amazon case holds unit_size units (bags).
 const stockUnitsPer = (item) => (item.ordered_unit === 'Cases' ? (item.ordered_unit_size || 1) : 1);
+const isMapped = (item) => Boolean(item.recipe_id && item.format);
+
+/**
+ * What a carton line takes from stock. A full carton = whole ERP boxes (12 bags each), only for a
+ * SKU that packs 12 per case; anything else is single bags. Boxes are never opened for Amazon.
+ * Uses the line's stock_unit / stock_qty when sent, and checks they match its quantity.
+ */
+function stockOf(item, line) {
+  const bags = line.quantity * stockUnitsPer(item);
+  const boxable = item.units_per_case === BAGS_PER_BOX && bags % BAGS_PER_BOX === 0;
+  const unit = line.stock_unit || (boxable ? 'box' : 'bag');
+  const qty = line.stock_qty ?? (unit === 'box' ? bags / BAGS_PER_BOX : bags);
+  if (unit === 'box' && item.units_per_case !== BAGS_PER_BOX) {
+    throw httpError(400, `${itemLabel(item)} packs ${item.units_per_case} per carton, but an ERP box holds ${BAGS_PER_BOX} bags: use single bags`);
+  }
+  if (unit === 'box' ? qty * BAGS_PER_BOX !== bags : qty !== bags) {
+    throw httpError(400, `${itemLabel(item)}: ${line.quantity} ordered = ${bags} bag(s), which is not ${qty} ${unit === 'box' ? `box(es) of ${BAGS_PER_BOX}` : 'single bag(s)'}`);
+  }
+  return { stock_unit: unit, stock_qty: qty };
+}
 /** The most that may ship for a PO item: the accepted quantity once Amazon sets it, else ordered. */
 const limitOf = (item) => item.accepted_qty ?? item.ordered_qty ?? 0;
 /** Carton size in the PO item's ordered unit: a Cases order ships one case per carton; Eaches fill units_per_case. */
@@ -181,7 +201,7 @@ function netWeightLbs(lines, itemsById) {
   for (const l of lines) {
     const item = itemsById.get(l.po_item_id);
     if (!item?.format) continue;
-    const bags = l.quantity * stockUnitsPer(item) * (item.unit_type === 'box' ? BAGS_PER_BOX : 1);
+    const bags = l.quantity * stockUnitsPer(item);
     grams += bags * parseInt(item.format, 10);
   }
   return Math.round((grams / GRAMS_PER_LB) * 100) / 100;
@@ -211,7 +231,7 @@ async function checkPlan(client, shipmentId, cartons) {
   for (const line of lines) {
     const item = items.get(line.po_item_id);
     if (!item) throw httpError(400, 'A carton line refers to an item that is not on this shipment\'s purchase orders');
-    if (!item.recipe_id || !item.format || !item.unit_type) {
+    if (!isMapped(item)) {
       throw httpError(409, `${itemLabel(item)} is not mapped to a product; map its SKU first`);
     }
     const batch = batches.get(line.batch_id);
@@ -222,8 +242,9 @@ async function checkPlan(client, shipmentId, cartons) {
     planned.set(item.id, (planned.get(item.id) || 0) + line.quantity);
 
     const key = `${batch.id}|${item.format}`;
+    Object.assign(line, stockOf(item, line));
     const n = need.get(key) || { batch, format: item.format, boxes: 0, bags: 0 };
-    n[item.unit_type === 'box' ? 'boxes' : 'bags'] += line.quantity * stockUnitsPer(item);
+    n[line.stock_unit === 'box' ? 'boxes' : 'bags'] += line.stock_qty;
     need.set(key, n);
 
     line.item = item;
@@ -245,14 +266,14 @@ async function checkPlan(client, shipmentId, cartons) {
     }
   }
 
-  // Boxes come from full boxes; bags from loose bags, then from opening the remaining boxes.
+  // Boxes come from full boxes and bags from single bags; a box is never opened for Amazon.
   for (const n of need.values()) {
     const [stock] = await shippableStock(client, n.batch.recipe_id, n.format, n.batch.id);
     const label = `Batch ${n.batch.batch_number} ${n.format}`;
     if (!stock) throw httpError(409, `${label} is not released for shipping or has no stock`);
-    const bagsLeft = stock.bags_on_hand + (stock.boxes_on_hand - n.boxes) * BAGS_PER_BOX;
-    if (n.boxes > stock.boxes_on_hand || n.bags > bagsLeft) {
-      throw httpError(409, `${label}: needs ${n.boxes} box(es) and ${n.bags} bag(s), but only ${stock.boxes_on_hand} box(es) and ${stock.bags_on_hand} loose bag(s) are in stock`);
+    if (n.boxes > stock.boxes_on_hand || n.bags > stock.bags_on_hand) {
+      throw httpError(409, `${label}: needs ${n.boxes} box(es) and ${n.bags} single bag(s), but only ${stock.boxes_on_hand} box(es) and ${stock.bags_on_hand} single bag(s) are in stock`
+        + (n.bags > stock.bags_on_hand ? '. Boxes are not opened for Amazon: open one in Ready to Ship first, or take the bags from another batch' : ''));
     }
   }
   return cartons;
@@ -326,9 +347,9 @@ async function saveCartons(client, id, cartons) {
     );
     for (const l of c.items) {
       await client.query(
-        `INSERT INTO amazon_carton_items (carton_id, po_item_id, batch_id, quantity, lot_number, expiry_date, expiry_source)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [carton.id, l.po_item_id, l.batch_id, l.quantity, l.lot_number, l.expiry_date, l.expiry_source]
+        `INSERT INTO amazon_carton_items (carton_id, po_item_id, batch_id, quantity, lot_number, expiry_date, expiry_source, stock_unit, stock_qty)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [carton.id, l.po_item_id, l.batch_id, l.quantity, l.lot_number, l.expiry_date, l.expiry_source, l.stock_unit, l.stock_qty]
       );
     }
   }
@@ -345,6 +366,7 @@ async function savedPlan(db, id) {
     ...c,
     items: lines.filter((l) => l.carton_id === c.id).map((l) => ({
       id: l.id, po_item_id: l.po_item_id, batch_id: l.batch_id, quantity: l.quantity,
+      stock_unit: l.stock_unit, stock_qty: l.stock_qty,
       expiry_date: l.expiry_source === 'manual' ? l.expiry_date : null
     }))
   }));
@@ -380,19 +402,20 @@ async function markReady(client, id, userId) {
     [await erpInvoiceNumber(client, s), s.requested_pickup_date]
   );
 
-  // One ERP line per PO item and batch, in stock units, drawn from exactly that batch.
+  // One ERP line per PO item, batch and stock unit (boxes / single bags), drawn from exactly that
+  // batch: the same lines and allocations the Shipping page and finished stock count.
   const groups = new Map();
   for (const l of lines) {
-    const key = `${l.po_item_id}|${l.batch_id}`;
-    const g = groups.get(key) || { item: l.item, batch_id: l.batch_id, units: 0 };
-    g.units += l.quantity * stockUnitsPer(l.item);
+    const key = `${l.po_item_id}|${l.batch_id}|${l.stock_unit}`;
+    const g = groups.get(key) || { item: l.item, batch_id: l.batch_id, unit: l.stock_unit, units: 0 };
+    g.units += l.stock_qty;
     groups.set(key, g);
   }
   for (const g of groups.values()) {
     const { rows: [line] } = await client.query(
       `INSERT INTO shipment_lines (shipment_id, recipe_id, format, unit_type, quantity, product_description)
        VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-      [erp.id, g.item.recipe_id, g.item.format, g.item.unit_type, g.units,
+      [erp.id, g.item.recipe_id, g.item.format, g.unit, g.units,
         `${g.item.recipe_name} ${g.item.format} · ${itemLabel(g.item)}`.slice(0, 255)]
     );
     await allocateLine(client, line.id, { batchId: g.batch_id, userId, strict: true, method: 'manual' });
@@ -491,16 +514,17 @@ async function batchSuggestions(db, id) {
   await loadShipment(db, id);
   const out = [];
   for (const item of await shipmentItems(db, id)) {
-    const entry = { po_item_id: item.id, po_number: item.po_number, item_seq: item.item_seq, vendor_sku: item.vendor_sku, upc: item.upc, carton_size: cartonSizeOf(item), mapped: Boolean(item.recipe_id && item.format && item.unit_type), batches: [] };
+    const entry = { po_item_id: item.id, po_number: item.po_number, item_seq: item.item_seq, vendor_sku: item.vendor_sku, upc: item.upc, carton_size: cartonSizeOf(item), mapped: isMapped(item), batches: [] };
     if (entry.mapped) {
       const per = stockUnitsPer(item);
       for (const b of await shippableStock(db, item.recipe_id, item.format)) {
-        const units = item.unit_type === 'box' ? b.boxes_on_hand : b.bags_on_hand + b.boxes_on_hand * BAGS_PER_BOX;
+        // Full cartons take boxes, partial cartons single bags (no box is opened).
+        const units = b.boxes_on_hand * BAGS_PER_BOX + b.bags_on_hand;
         if (units < per) continue;
         entry.batches.push({
           batch_id: b.batch_id, batch_number: b.batch_number, production_date: b.production_date,
           boxes_on_hand: b.boxes_on_hand, bags_on_hand: b.bags_on_hand,
-          available_qty: Math.floor(units / per), // in the PO item's ordered unit
+          available_qty: Math.floor(units / per), // in the PO item's ordered unit, boxes + single bags
           expiry_date: b.best_before_date
         });
       }
@@ -537,9 +561,10 @@ async function setCartonCodes(client, id, entries) {
 }
 
 /**
- * Case pack from stock, oldest batch first (FIFO): per PO item, full cartons of its carton size and
- * one partial carton for the rest, one SKU per carton. A carton takes two batches only when the
- * older one runs out mid-carton. Replaces the draft's plan; returns notes on splits and shortages.
+ * Case pack from stock, oldest batch first (FIFO), one SKU per carton. Per PO item: each full carton
+ * takes boxes (12 bags = 1 box, for SKUs that pack 12), the partial carton takes single bags. A box is
+ * never opened: when single bags run short, the partial carton is left for the user, with a note.
+ * A full carton takes two batches only when the older one runs out. Replaces the draft's plan.
  */
 async function autoPack(client, id) {
   const s = await loadShipment(client, id, { lock: true });
@@ -547,54 +572,71 @@ async function autoPack(client, id) {
   const notes = [];
   const cartons = [];
   const left = new Map(); // batch|format -> { boxes, bags } not yet packed, shared by PO items of one product
+  const addCarton = (lines) => {
+    cartons.push({ carton_number: cartons.length + 1, tracking_number: null, amazon_carton_id: null, items: lines.map(({ batch_number: _, ...l }) => l) });
+    return cartons.length;
+  };
   for (const item of await shipmentItems(client, id)) {
-    let toShip = limitOf(item) - item.in_other_shipments;
+    const toShip = limitOf(item) - item.in_other_shipments;
     if (toShip <= 0) continue;
     const label = itemLabel(item);
-    if (!item.recipe_id || !item.format || !item.unit_type) {
+    if (!isMapped(item)) {
       notes.push(`${label} is not mapped to a product: not packed`);
       continue;
     }
-    const per = stockUnitsPer(item);
+    const per = stockUnitsPer(item);          // bags per ordered unit
+    const size = cartonSizeOf(item);          // ordered units per carton
+    const cartonBags = size * per;
+    const boxesPerCarton = item.units_per_case === BAGS_PER_BOX && cartonBags % BAGS_PER_BOX === 0 ? cartonBags / BAGS_PER_BOX : 0;
     const batches = (await shippableStock(client, item.recipe_id, item.format)).map((b) => {
       const key = `${b.batch_id}|${item.format}`;
       if (!left.has(key)) left.set(key, { boxes: b.boxes_on_hand, bags: b.bags_on_hand });
       return { ...b, stock: left.get(key) };
     });
-    const available = ({ stock }) => Math.floor((item.unit_type === 'box' ? stock.boxes : stock.bags + stock.boxes * BAGS_PER_BOX) / per);
-    // Bags come from loose bags first, then from opening boxes (as checkPlan counts them).
-    const take = ({ stock }, qty) => {
-      const units = qty * per;
-      if (item.unit_type === 'box') { stock.boxes -= units; return; }
-      const fromBoxes = Math.max(0, units - stock.bags);
-      const opened = Math.ceil(fromBoxes / BAGS_PER_BOX);
-      stock.boxes -= opened;
-      stock.bags += opened * BAGS_PER_BOX - units;
-    };
-    while (toShip > 0) {
-      const want = Math.min(cartonSizeOf(item), toShip);
+    // Take `units` (boxes or bags) FIFO; all or nothing. Returns carton lines, or null when short.
+    const take = (unit, units) => {
+      const field = unit === 'box' ? 'boxes' : 'bags';
+      // Whole ordered units: bags in steps of the case size, boxes in steps of case size / 12.
+      const step = unit === 'box' ? Math.max(1, per / BAGS_PER_BOX) : per;
+      if (batches.reduce((a, b) => a + Math.floor(b.stock[field] / step) * step, 0) < units) return null;
       const lines = [];
-      let need = want;
+      let need = units;
       for (const b of batches) {
-        const qty = Math.min(need, available(b));
-        if (qty <= 0) continue;
-        take(b, qty);
-        lines.push({ po_item_id: item.id, batch_id: b.batch_id, quantity: qty, batch_number: b.batch_number });
-        need -= qty;
+        const n = Math.min(need, Math.floor(b.stock[field] / step) * step);
+        if (n <= 0) continue;
+        b.stock[field] -= n;
+        need -= n;
+        lines.push({
+          po_item_id: item.id, batch_id: b.batch_id, batch_number: b.batch_number, stock_unit: unit, stock_qty: n,
+          quantity: unit === 'box' ? (n * BAGS_PER_BOX) / per : n / per
+        });
         if (!need) break;
       }
-      if (lines.length) {
-        const number = cartons.length + 1;
-        cartons.push({ carton_number: number, tracking_number: null, amazon_carton_id: null, items: lines.map(({ batch_number: _, ...l }) => l) });
-        if (lines.length > 1) {
-          notes.push(`Carton ${number} (${label}) is split across batches ${lines.map((l) => `${l.batch_number} (${l.quantity})`).join(' + ')}: batch ${lines[0].batch_number} had too little left for a whole carton`);
-        }
-      }
-      if (need) {
-        notes.push(`${label}: ${toShip - (want - need)} not packed, no released stock left`);
+      return lines;
+    };
+    const split = (number, lines) => lines.length > 1 && notes.push(
+      `Carton ${number} (${label}) is split across batches ${lines.map((l) => `${l.batch_number} (${l.quantity})`).join(' + ')}: batch ${lines[0].batch_number} had too little left`
+    );
+
+    const full = Math.floor(toShip / size);
+    const rest = toShip - full * size;
+    for (let i = 0; i < full; i += 1) {
+      const lines = boxesPerCarton ? take('box', boxesPerCarton) : take('bag', cartonBags);
+      if (!lines) {
+        const what = boxesPerCarton ? 'boxes' : 'single bags';
+        notes.push(`${label}: ${full - i} full carton(s) of ${size} not packed, not enough ${what} in stock`);
         break;
       }
-      toShip -= want;
+      split(addCarton(lines), lines);
+    }
+    if (rest) {
+      const lines = take('bag', rest * per);
+      if (!lines) {
+        const have = batches.reduce((a, b) => a + b.stock.bags, 0);
+        notes.push(`${label}: the partial carton of ${rest} was not packed: only ${have} single bag(s) in stock and boxes are not opened. Open a box in Ready to Ship, or pack it by hand`);
+      } else {
+        split(addCarton(lines), lines);
+      }
     }
   }
   if (!cartons.length) throw httpError(409, `Nothing to pack${notes.length ? `: ${notes.join('; ')}` : ': every PO item is already planned in other shipments'}`);

@@ -22,7 +22,6 @@ async function stock(batchId) {
   );
   return { boxes: Number(rows[0].boxes_on_hand), bags: Number(rows[0].bags_on_hand) };
 }
-const totalBags = (s) => s.boxes * 12 + s.bags;
 
 async function po(number, fc, items) {
   const { rows: [p] } = await pool.query(
@@ -33,8 +32,8 @@ async function po(number, fc, items) {
     const { rows: [m] } = await pool.query('SELECT recipe_id, format, unit_type FROM amazon_item_map WHERE vendor_sku = $1', [sku]);
     const { rows: [i] } = await pool.query(
       `INSERT INTO amazon_po_items (po_id, item_seq, vendor_sku, ordered_qty, ordered_unit, ordered_unit_size, accepted_qty, recipe_id, format, unit_type, raw)
-       VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9,'{}') RETURNING id`,
-      [p.id, seq, sku, qty, unit, accepted ?? null, m?.recipe_id || null, m?.format || null, m?.unit_type || null]
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'{}') RETURNING id`,
+      [p.id, seq, sku, qty, unit, unit === 'Cases' ? 12 : 1, accepted ?? null, m?.recipe_id || null, m?.format || null, m?.unit_type || null]
     );
     out[seq] = i.id;
   }
@@ -53,7 +52,7 @@ beforeAll(async () => {
   guest = await userToken('View-Only Guest');
   ids.honey = (await pool.query("INSERT INTO recipes (name) VALUES ('Honey Almond') RETURNING id")).rows[0].id;
   ids.cocoa = (await pool.query("INSERT INTO recipes (name) VALUES ('Cocoa') RETURNING id")).rows[0].id;
-  ids.a1 = await packedBatch('B-A1', ids.honey, '2026-09-01', 'Released', 5, 6);
+  ids.a1 = await packedBatch('B-A1', ids.honey, '2026-09-01', 'Released', 5, 12);
   ids.a2 = await packedBatch('B-A2', ids.honey, '2026-10-01', 'Released', 10, 0);
   ids.hold = await packedBatch('B-HOLD', ids.honey, '2026-08-01', 'Quality Hold', 10, 0);
   ids.c1 = await packedBatch('B-C1', ids.cocoa, '2026-09-15', 'Released', 5, 0);
@@ -100,7 +99,7 @@ test('the batch must be the PO item\'s product, released and in stock', async ()
   // B-A1 has 5 boxes; two PO items together want 6.
   res = await cartons(ids.ship, [{ carton_number: 1, items: [line(ids.po1['1'], ids.a1, 4), line(ids.po2['1'], ids.a1, 2)] }]);
   expect(res.status).toBe(409);
-  expect(res.body.error).toMatch(/B-A1 575g: needs 6 box\(es\) and 0 bag\(s\), but only 5 box\(es\)/);
+  expect(res.body.error).toMatch(/B-A1 575g: needs 6 box\(es\) and 0 single bag\(s\), but only 5 box\(es\) and 12 single bag\(s\)/);
 });
 
 test('quantity per PO item cannot exceed ordered, or accepted once set, across cartons', async () => {
@@ -129,10 +128,10 @@ test('batch suggestions list matching released batches oldest first, with the ba
   expect(res.status).toBe(200);
   const boxes = res.body.find((s) => s.po_item_id === ids.po1['1']);
   expect(boxes.batches.map((b) => [b.batch_number, b.available_qty, b.expiry_date])).toEqual([
-    ['B-A1', 5, '2027-09-27'], ['B-A2', 10, '2027-10-27']
+    ['B-A1', 6, '2027-09-27'], ['B-A2', 10, '2027-10-27'] // cases of 12: 5 boxes + 12 single bags = 6
   ]);
   const bags = res.body.find((s) => s.po_item_id === ids.po1['2']);
-  expect(bags.batches[0]).toMatchObject({ batch_number: 'B-A1', available_qty: 66 });
+  expect(bags.batches[0]).toMatchObject({ batch_number: 'B-A1', available_qty: 72, boxes_on_hand: 5, bags_on_hand: 12 });
   expect(res.body.find((s) => s.po_item_id === ids.po1['3'])).toMatchObject({ mapped: false, batches: [] });
 });
 
@@ -159,7 +158,7 @@ test('expiry: the batch best before date, or typed per line; a batch without one
   res = await move(ids.ship, 'ready');
   expect(res.status).toBe(409);
   expect(res.body.error).toBe('Batch B-A2 has no best before date: set it in Production, or type an expiry date on those carton lines');
-  expect(await stock(ids.a1)).toEqual({ boxes: 5, bags: 6 });
+  expect(await stock(ids.a1)).toEqual({ boxes: 5, bags: 12 });
   await pool.query("UPDATE production_batches SET best_before_date = '2027-10-27' WHERE id = $1", [ids.a2]);
 });
 
@@ -211,8 +210,18 @@ test('ready deducts stock through one Amazon ERP shipment that recall sees', asy
 
   const { rows: [erp] } = await pool.query('SELECT * FROM shipments WHERE id = $1', [res.body.shipment_id]);
   expect(erp).toMatchObject({ source: 'Amazon', customer_name: 'Amazon.ca', invoice_number: 'AMZ-PO1-PO2', qbo_sync_status: 'NOT_REQUIRED', shipped_at: '2027-01-20' });
-  // B-A1: 3 boxes out, 1 box opened for 10 bags (6 loose + 4 of the 12).
-  expect(await stock(ids.a1)).toEqual({ boxes: 1, bags: 8 });
+  // B-A1: 3 cases = 3 full boxes, and 10 single bags (no box opened).
+  expect(await stock(ids.a1)).toEqual({ boxes: 2, bags: 2 });
+  const { rows: erpLines } = await pool.query(
+    `SELECT l.unit_type, l.quantity, a.boxes, a.bags FROM shipment_lines l JOIN shipment_allocations a ON a.line_id = l.id
+      WHERE l.shipment_id = $1 ORDER BY l.unit_type, l.quantity`, [res.body.shipment_id]
+  );
+  expect(erpLines).toEqual([
+    { unit_type: 'bag', quantity: 10, boxes: 0, bags: 10 },
+    { unit_type: 'box', quantity: 2, boxes: 2, bags: 0 },
+    { unit_type: 'box', quantity: 3, boxes: 3, bags: 0 }
+  ]);
+  expect((await pool.query("SELECT COUNT(*)::int AS n FROM inventory_adjustments WHERE reason = 'auto_open_for_shipment'")).rows[0].n).toBe(0);
   expect(await stock(ids.a2)).toEqual({ boxes: 8, bags: 0 });
 
   const recall = await api().get('/api/recall/batch/B-A1').set(auth(clerk));
@@ -239,8 +248,8 @@ test('back to draft and cancel return the stock', async () => {
   let res = await move(ids.ship, 'draft');
   expect(res.status).toBe(200);
   expect(res.body).toMatchObject({ status: 'draft', shipment_id: null });
-  // The opened box stays opened (as loose bags), like any shipment reversal.
-  expect(totalBags(await stock(ids.a1))).toBe(5 * 12 + 6);
+  // Boxes and single bags return as they were taken.
+  expect(await stock(ids.a1)).toEqual({ boxes: 5, bags: 12 });
   expect(await stock(ids.a2)).toEqual({ boxes: 10, bags: 0 });
   expect((await pool.query("SELECT COUNT(*)::int AS n FROM shipments WHERE source = 'Amazon'")).rows[0].n).toBe(0);
   // Back in draft the cartons keep their SSCCs, also when the plan is saved again.
@@ -259,7 +268,7 @@ test('back to draft and cancel return the stock', async () => {
   res = await move(ids.ship, 'cancel');
   expect(res.status).toBe(200);
   expect(res.body).toMatchObject({ status: 'cancelled', shipment_id: null });
-  expect(totalBags(await stock(ids.a1))).toBe(5 * 12 + 6);
+  expect(await stock(ids.a1)).toEqual({ boxes: 5, bags: 12 });
   expect(await stock(ids.a2)).toEqual({ boxes: 10, bags: 0 });
   expect((await move(ids.ship, 'ready')).status).toBe(409);
 

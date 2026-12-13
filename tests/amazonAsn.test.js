@@ -101,12 +101,12 @@ const posts = () => global.fetch.mock.calls.filter(([url, init]) => String(url).
 const sentBody = (n) => JSON.parse(posts()[n][1].body);
 
 // --- fixtures ---------------------------------------------------------------------------------
-async function packedBatch(number, recipeId, date, boxes) {
+async function packedBatch(number, recipeId, date, boxes, bags) {
   const { rows: [b] } = await pool.query(
     `INSERT INTO production_batches (batch_number, recipe_id, production_date, best_before_date, bins_count, status, packaged_at)
      VALUES ($1,$2,$3,$4,2,'Released',NOW()) RETURNING id`, [number, recipeId, date, bestBeforeFor(date)]
   );
-  await pool.query('INSERT INTO batch_packaging (batch_id, boxes_575g, bags_575g) VALUES ($1,$2,0)', [b.id, boxes]);
+  await pool.query('INSERT INTO batch_packaging (batch_id, boxes_575g, bags_575g) VALUES ($1,$2,$3)', [b.id, boxes, bags]);
   return b.id;
 }
 async function po(number, items) {
@@ -140,8 +140,8 @@ beforeAll(async () => {
   admin = await userToken('Administrator');
   clerk = await userToken('Shipping Clerk');
   const honey = (await pool.query("INSERT INTO recipes (name) VALUES ('Honey Almond') RETURNING id")).rows[0].id;
-  ids.b1 = await packedBatch('B-0901', honey, '2026-09-01', 20);
-  ids.b2 = await packedBatch('B-1001', honey, '2026-10-01', 10);
+  ids.b1 = await packedBatch('B-0901', honey, '2026-09-01', 20, 30); // cases of 2 bags ship as single bags
+  ids.b2 = await packedBatch('B-1001', honey, '2026-10-01', 10, 10);
   await pool.query(`INSERT INTO amazon_item_map (vendor_sku, recipe_id, format, unit_type) VALUES ('AMZB02', $1, '575g', 'box'), ('AMZB04', $1, '575g', 'bag')`, [honey]);
   // PO1 orders cases of 2 boxes; PO2 orders single bags.
   ids.po1 = await po('71OEEW8K', [['1', 'B08D8XSSYS', 'AMZB02', 3, 'Cases', 2]]);

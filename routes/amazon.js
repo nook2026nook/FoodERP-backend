@@ -33,7 +33,8 @@ const itemMapSchema = z.object({
   asin: z.string().trim().max(20).nullable().optional(),
   recipe_id: z.string().uuid(),
   format: z.enum(['575g', '312g']),
-  unit_type: z.enum(['box', 'bag']),
+  // No longer used for stock (full cartons take boxes, partial cartons single bags); kept for old clients.
+  unit_type: z.enum(['box', 'bag']).nullable().optional(),
   // UPC-A: 12 digits, the last one the GS1 check digit.
   upc: z.string().trim().regex(/^\d{12}$/, 'A UPC is 12 digits')
     .refine((u) => gs1CheckDigit(u.slice(0, 11)) === Number(u[11]), 'The UPC check digit is wrong').nullable().optional(),
@@ -140,11 +141,11 @@ router.put('/item-map', requireAdmin, async (req, res, next) => {
          format = EXCLUDED.format, unit_type = EXCLUDED.unit_type, units_per_case = EXCLUDED.units_per_case,
          upc = EXCLUDED.upc, notes = EXCLUDED.notes, updated_at = NOW()
        RETURNING *`,
-      [d.vendor_sku, d.asin ?? null, d.recipe_id, d.format, d.unit_type, d.units_per_case, d.upc ?? null, d.notes ?? null]
+      [d.vendor_sku, d.asin ?? null, d.recipe_id, d.format, d.unit_type ?? null, d.units_per_case, d.upc ?? null, d.notes ?? null]
     );
     const { rowCount: applied } = await req.db.query(
       'UPDATE amazon_po_items SET recipe_id = $2, format = $3, unit_type = $4 WHERE vendor_sku = $1',
-      [d.vendor_sku, d.recipe_id, d.format, d.unit_type]
+      [d.vendor_sku, d.recipe_id, d.format, d.unit_type ?? null]
     );
     await logAudit(req.db, req.user.id, 'UPSERT', 'amazon_item_map', d.vendor_sku, before || null, mapping, req.ip);
     res.json({ mapping, applied });
@@ -191,7 +192,10 @@ const cartonsSchema = z.object({
     items: z.array(z.object({
       po_item_id: uuid,
       batch_id: uuid,
-      quantity: z.number().int().positive(),            // in the PO item's ordered unit
+      quantity: z.number().int().positive(),            // in the PO item's ordered unit (1 unit = 1 bag)
+      // What it takes from stock; left out = whole boxes for a full 12-bag carton, else single bags.
+      stock_unit: z.enum(['box', 'bag']).optional(),
+      stock_qty: z.number().int().positive().optional(),
       expiry_date: day.nullable().optional()            // typed in: overrides the batch's best before date
     })).max(200)
   })).max(500)

@@ -50,7 +50,7 @@ beforeAll(async () => {
   ids.maple = await recipe('Maple');
   await bagBatch('H-0901', ids.honey, '2026-09-01', 0, 20);
   await bagBatch('H-1001', ids.honey, '2026-10-01', 2, 0); // 24 bags in 2 boxes
-  await bagBatch('C-0901', ids.cocoa, '2026-09-01', 0, 5);
+  await bagBatch('C-0901', ids.cocoa, '2026-09-01', 0, 6);
   await bagBatch('M-0901', ids.maple, '2026-09-01', 0, 12);
 });
 
@@ -76,17 +76,15 @@ test('item map: UPC is 12 digits with a valid check digit; units per case defaul
   expect(detail.body.items[0]).toMatchObject({ upc: UPC, units_per_case: 12 });
 });
 
-test('auto-pack: full cartons of 12 and one partial, oldest batch first, split only when a batch runs out', async () => {
+test('auto-pack: full cartons of 12 from boxes, the partial carton from single bags, oldest batch first', async () => {
   ids.ship = (await api().post('/api/amazon/shipments').set(auth(clerk)).send({ po_numbers: ['CP1PO'] })).body.id;
   const res = await post(ids.ship, 'auto-pack');
   expect(res.status).toBe(200);
-  // 30 honey bags: 12 + 12 + 6; H-0901 has 20, so carton 2 takes 8 from it and 4 from H-1001. Cocoa: 5 of 6 in stock.
-  expect(plan(res.body)).toEqual([[1, 'H-0901:12'], [2, 'H-0901:8+H-1001:4'], [3, 'H-1001:6'], [4, 'C-0901:5']]);
-  expect(res.body.auto_pack.notes).toEqual([
-    'Carton 2 (PO CP1PO item 1 (AMZB04)) is split across batches H-0901 (8) + H-1001 (4): batch H-0901 had too little left for a whole carton',
-    'PO CP1PO item 2 (AMZC05): 1 not packed, no released stock left'
-  ]);
-  expect(res.body.cartons[0].items[0]).toMatchObject({ expiry_date: '2027-09-27', expiry_source: 'best_before', upc: UPC });
+  // 30 honey bags = 2 full cartons (1 box each; only H-1001 has boxes) + 6 single bags (H-0901). Cocoa: 6 single bags.
+  expect(plan(res.body)).toEqual([[1, 'H-1001:12'], [2, 'H-1001:12'], [3, 'H-0901:6'], [4, 'C-0901:6']]);
+  expect(res.body.cartons.map((c) => c.items.map((l) => `${l.stock_unit}:${l.stock_qty}`).join())).toEqual(['box:1', 'box:1', 'bag:6', 'bag:6']);
+  expect(res.body.auto_pack.notes).toEqual([]);
+  expect(res.body.cartons[0].items[0]).toMatchObject({ expiry_date: '2027-10-27', expiry_source: 'best_before', upc: UPC });
   expect(res.body.items.find((i) => i.id === ids.po1['1'])).toMatchObject({ upc: UPC, units_per_case: 12, remaining: 0 });
 
   // Auto-pack again gives the same plan (it replaces, it does not add).
