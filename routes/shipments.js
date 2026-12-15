@@ -9,6 +9,7 @@ const {
 const { requireAdmin } = require('../middleware/auth');
 const { httpError } = require('../utils/stock');
 const { applyMappings } = require('../utils/qboSync');
+const { inferUnitType } = require('../utils/qboMapping');
 
 const router = express.Router();
 router.use(authenticate, requireMenuAccess('shipping', 'reports', 'recall'));
@@ -180,8 +181,12 @@ router.put('/lines/:id/batch', requireEdit('shipping'), async (req, res, next) =
         throw httpError(409, `This invoice line is ${line.format}; choose ${line.format} stock of the batch`);
       }
 
+      // Never a silent box: the line's unit, the one sent, or what the QuickBooks item name clearly says.
+      const unitType = line.unit_type || d.unit_type || inferUnitType(line.product_description);
+      if (!unitType) {
+        throw httpError(400, 'Choose box or single bag for this line: the QuickBooks item name does not say which it is');
+      }
       await releaseLine(client, line.id);
-      const unitType = line.unit_type || d.unit_type || 'box';
       await client.query(
         'UPDATE shipment_lines SET recipe_id = $1, format = $2, unit_type = $3 WHERE id = $4',
         [batch.recipe_id, d.format, unitType, line.id]
@@ -221,6 +226,35 @@ router.post('/lines/:id/release', requireAdmin, async (req, res, next) => {
       return n;
     });
     res.json({ removed });
+  } catch (e) { handleError(e, res, next); }
+});
+
+// POST /api/shipments/lines/:id/unmap { reset_product? } — take a line's stock back (its allocations are removed and
+// the batches get it again) so it can be mapped again. With reset_product (QuickBooks lines only) the line also
+// forgets its recipe / size / unit, so it can be mapped to any batch; without it, POST /qbo/item-mappings/:id/reapply
+// puts the corrected mapping on the line.
+router.post('/lines/:id/unmap', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const d = z.object({ reset_product: z.boolean().optional() }).parse(req.body || {});
+    const result = await withTransaction(async (client) => {
+      await rejectAmazonLine(client, req.params.id);
+      const { rows: [line] } = await client.query('SELECT * FROM shipment_lines WHERE id = $1 FOR UPDATE', [req.params.id]);
+      if (!line) throw httpError(404, 'Shipment line not found');
+      if (d.reset_product && !line.qbo_item_id) {
+        throw httpError(409, 'Only QuickBooks invoice lines can forget their product; remove a manual dispatch from its shipment instead');
+      }
+      const removed = await releaseLine(client, line.id);
+      if (d.reset_product) {
+        await client.query(
+          "UPDATE shipment_lines SET recipe_id = NULL, format = NULL, unit_type = NULL, allocation_status = 'unallocated' WHERE id = $1", [line.id]
+        );
+      }
+      await logAudit(client, req.user.id, 'UNMAP_LINE', 'shipment_line', line.id,
+        { recipe_id: line.recipe_id, format: line.format, unit_type: line.unit_type, allocation_status: line.allocation_status },
+        { allocations_removed: removed, product_reset: Boolean(d.reset_product) }, req.ip);
+      return { removed, product_reset: Boolean(d.reset_product) };
+    });
+    res.json(result);
   } catch (e) { handleError(e, res, next); }
 });
 

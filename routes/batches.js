@@ -72,7 +72,8 @@ const bakingGroupSchema = z.object({
     });
   })
 });
-const packagingSchema = z.object({ ...countsSchema, splits: z.array(splitSchema).default([]), ignore_split_mismatch: ignoreMismatch });
+// Packaging can also fix the batch's best before date: omitted = keep, a date = manual, null = back to the rule.
+const packagingSchema = z.object({ ...countsSchema, best_before_date: bestBefore, splits: z.array(splitSchema).default([]), ignore_split_mismatch: ignoreMismatch });
 const packagingGroupSchema = z.object({
   batch_number: z.string().trim().min(1).max(100),
   packaging_date: date,
@@ -81,6 +82,7 @@ const packagingGroupSchema = z.object({
   runs: z.array(z.object({
     batch_id: z.string().uuid(),
     ...countsSchema,
+    best_before_date: bestBefore,
     splits: z.array(splitSchema).default([])
   })).min(1).superRefine((runs, ctx) => {
     const batchIds = new Set();
@@ -468,6 +470,7 @@ router.post('/packaging/group', requireEdit('production'), async (req, res, next
            pkg.cost.bag575, pkg.cost.box575, pkg.cost.bag312, pkg.cost.box312, pkg.cost.other,
            pkg.cost.total, d.packaging_date, JSON.stringify(d.packaging_employees), batch.id]
         );
+        await applyBestBefore(client, batch.id, run.best_before_date);
         const after = await batchDetail(client, batch.id);
         await logAudit(client, req.user.id, 'UPDATE', 'batch_packaging', batch.id, before, after, req.ip);
         runs.push(after);
@@ -517,6 +520,7 @@ router.put('/:id/packaging', requireEdit('production'), async (req, res, next) =
          pkg.cost.bag575, pkg.cost.box575, pkg.cost.bag312, pkg.cost.box312, pkg.cost.other, pkg.cost.total,
          batch.id]
       );
+      await applyBestBefore(client, batch.id, d.best_before_date);
 
       const after = await batchDetail(client, batch.id);
       await logAudit(client, req.user.id, 'UPDATE', 'batch_packaging', batch.id, before, after, req.ip);

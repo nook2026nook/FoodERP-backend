@@ -252,13 +252,16 @@ describe('baking batch', () => {
 
     const packaged = await api().post('/api/batches/packaging/group').set(auth(operator)).send({
       batch_number: 'B-GROUP', packaging_date: '2026-10-26', packaging_employees: ['Taylor'],
-      runs: saved.body.runs.map(run => ({
+      runs: saved.body.runs.map((run, i) => ({
         batch_id: run.id, bags_575g: 1, boxes_575g: 0, bags_312g: 0, boxes_312g: 0,
+        // The first item gets a typed best before date; the second follows the rule.
+        ...(i === 0 ? { best_before_date: '2027-05-31' } : {}),
         splits: [{ item_id: ids.bag, lot_id: ids.bagLot, quantity: 1 }]
       }))
     });
     expect(packaged.status).toBe(200);
     expect(packaged.body.runs).toHaveLength(2);
+    expect(packaged.body.runs.map(run => [run.best_before_date, run.best_before_manual])).toEqual([['2027-05-31', true], ['2027-10-27', false]]);
     expect(packaged.body.runs.map(run => run.packaging_employees)).toEqual([['Taylor'], ['Taylor']]);
     expect(packaged.body.runs.map(run => String(run.packaging_date))).toEqual(['2026-10-26', '2026-10-26']);
 
@@ -337,6 +340,34 @@ describe('packaging', () => {
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('Completed');
     expect(Number(res.body.total_pkg_cost)).toBe(5.4);
+    expect(await remaining(ids.bagLot)).toBe(970);
+    expect(await remaining(ids.boxLot)).toBe(98);
+  });
+
+  test('packaging can set the best before date: omitted keeps it, a date is manual, null returns to the rule', async () => {
+    const save = async (extra) => {
+      const reqs = await api().get(`/api/batches/${ids.batch}/packaging-requirements`).set(auth(operator)).query(counts);
+      return api().put(`/api/batches/${ids.batch}/packaging`).set(auth(operator)).send({ ...counts, ...extra, splits: splitsFrom(reqs.body.requirements) });
+    };
+    const rule = (await pool.query('SELECT production_date FROM production_batches WHERE id = $1', [ids.batch])).rows[0].production_date;
+    const ruled = `${Number(rule.slice(0, 4)) + 1}-${rule.slice(5, 7)}-27`;
+
+    let res = await save({});
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ best_before_date: ruled, best_before_manual: false });
+
+    res = await save({ best_before_date: '2027-06-30' });
+    expect(res.body).toMatchObject({ best_before_date: '2027-06-30', best_before_manual: true });
+    res = await save({});
+    expect(res.body).toMatchObject({ best_before_date: '2027-06-30', best_before_manual: true });
+    expect((await save({ best_before_date: '30/06/2027' })).status).toBe(400);
+
+    // The batch list behind the Packaging tab dropdown carries it.
+    const list = await api().get('/api/batches').set(auth(operator));
+    expect(list.body.find((b) => b.id === ids.batch)).toMatchObject({ best_before_date: '2027-06-30', best_before_manual: true });
+
+    res = await save({ best_before_date: null });
+    expect(res.body).toMatchObject({ best_before_date: ruled, best_before_manual: false });
     expect(await remaining(ids.bagLot)).toBe(970);
     expect(await remaining(ids.boxLot)).toBe(98);
   });

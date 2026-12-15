@@ -6,6 +6,9 @@ const { authenticate, requireAdmin, requireMenuAccess, requireEdit } = require('
 const { logAudit } = require('../utils/audit');
 const qboClient = require('../utils/qboClient');
 const { syncInvoices, applyMappings, configuredStartDate, configuredEndDate, setStartDate } = require('../utils/qboSync');
+const { inferUnitType, reapplyMapping } = require('../utils/qboMapping');
+const { withTransaction } = require('../db');
+const { httpError } = require('../utils/stock');
 
 const router = express.Router();
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -141,13 +144,32 @@ router.get('/items', requireAdmin, async (req, res, next) => {
     }
     res.json(items
       .filter(i => i.Type !== 'Category')
-      .map(i => ({ id: String(i.Id), name: i.FullyQualifiedName || i.Name, type: i.Type, sku: i.Sku || null, active: i.Active !== false, unit_price: i.UnitPrice ?? null }))
+      .map(i => ({
+        id: String(i.Id), name: i.FullyQualifiedName || i.Name, type: i.Type, sku: i.Sku || null, active: i.Active !== false, unit_price: i.UnitPrice ?? null,
+        // Only when the name clearly says Case / Pack 12 (box) or Bag / Single (bag); otherwise null: the user must choose.
+        suggested_unit_type: inferUnitType(i.FullyQualifiedName || i.Name)
+      }))
       .sort((a, b) => a.name.localeCompare(b.name)));
   } catch (e) { handleError(e, res, next); }
 });
 
 // Item mappings: QuickBooks product -> recipe + format + bag/box.
-router.get('/item-mappings', requireAdmin, async (req, res, next) => {
+// Read: anyone on the Shipping page. Edit, delete and re-apply: Administrator or Shipping Clerk.
+const uuid = z.string().uuid();
+const mappingFields = {
+  recipe_id: uuid,
+  format: z.enum(['575g', '312g']),
+  // Required: a mapping never defaults to box (a wrong default counted bags as boxes of 12).
+  unit_type: z.enum(['box', 'bag'], { errorMap: () => ({ message: 'Choose box or bag' }) })
+};
+const mappingPatchSchema = z.object({
+  recipe_id: mappingFields.recipe_id.optional(),
+  format: mappingFields.format.optional(),
+  unit_type: mappingFields.unit_type.optional(),
+  qbo_item_name: z.string().trim().min(1).max(255).optional()
+}).refine((d) => Object.keys(d).length > 0, { message: 'Nothing to change' });
+
+router.get('/item-mappings', requireMenuAccess('shipping'), async (req, res, next) => {
   try {
     const { rows } = await req.db.query(
       `SELECT m.*, r.name AS recipe_name FROM qbo_item_map m JOIN recipes r ON r.id = m.recipe_id
@@ -157,37 +179,93 @@ router.get('/item-mappings', requireAdmin, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// What changing a mapping means for invoice lines already synced (nothing is changed).
+const staleLines = async (db, id) => {
+  const { counts, needs_unmap_first: held } = await reapplyMapping(db, id, { dryRun: true });
+  return { lines_to_update: counts.to_update, lines_needing_unmap: held.length };
+};
+
 router.post('/item-mappings', requireAdmin, async (req, res, next) => {
   try {
     const d = z.object({
       qbo_item_id: z.string().min(1).max(100),
       qbo_item_name: z.string().min(1).max(255),
-      recipe_id: z.string().uuid(),
-      format: z.enum(['575g', '312g']),
-      unit_type: z.enum(['box', 'bag'])
+      ...mappingFields
     }).parse(req.body);
-    const { rows } = await req.db.query(
-      `INSERT INTO qbo_item_map (qbo_item_id, qbo_item_name, recipe_id, format, unit_type)
-       VALUES ($1,$2,$3,$4,$5)
-       ON CONFLICT (qbo_item_id) DO UPDATE SET qbo_item_name = EXCLUDED.qbo_item_name, recipe_id = EXCLUDED.recipe_id,
-         format = EXCLUDED.format, unit_type = EXCLUDED.unit_type, updated_at = NOW()
-       RETURNING *`,
-      [d.qbo_item_id, d.qbo_item_name, d.recipe_id, d.format, d.unit_type]
-    );
-    await logAudit(req.db, req.user.id, 'UPSERT', 'qbo_item_map', rows[0].id, null, rows[0], req.ip);
+    const mapping = await withTransaction(async (client) => {
+      const { rows: [before] } = await client.query('SELECT * FROM qbo_item_map WHERE qbo_item_id = $1 FOR UPDATE', [d.qbo_item_id]);
+      const { rows } = await client.query(
+        `INSERT INTO qbo_item_map (qbo_item_id, qbo_item_name, recipe_id, format, unit_type)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (qbo_item_id) DO UPDATE SET qbo_item_name = EXCLUDED.qbo_item_name, recipe_id = EXCLUDED.recipe_id,
+           format = EXCLUDED.format, unit_type = EXCLUDED.unit_type, updated_at = NOW()
+         RETURNING *`,
+        [d.qbo_item_id, d.qbo_item_name, d.recipe_id, d.format, d.unit_type]
+      );
+      await logAudit(client, req.user.id, 'UPSERT', 'qbo_item_map', rows[0].id, before || null, rows[0], req.ip);
+      return rows[0];
+    });
     // Lines that arrived before this mapping existed are mapped and allocated now.
     const applied = await applyMappings(req.db, req.user.id);
-    res.status(201).json({ mapping: rows[0], applied });
+    // Lines synced under an earlier version of this mapping are not touched: say how many.
+    res.status(201).json({ mapping, applied, ...(await staleLines(req.db, mapping.id)) });
   } catch (e) { handleError(e, res, next); }
 });
 
-router.delete('/item-mappings/:id', requireAdmin, async (req, res, next) => {
+// PUT /api/qbo/item-mappings/:id { recipe_id?, format?, unit_type?, qbo_item_name? } — fix a wrong mapping.
+// Lines already synced keep their product until POST .../reapply; the reply says how many differ.
+router.put('/item-mappings/:id', requireEdit('shipping'), async (req, res, next) => {
   try {
-    const { rows } = await req.db.query('DELETE FROM qbo_item_map WHERE id = $1 RETURNING *', [req.params.id]);
-    if (!rows.length) return res.status(404).json({ error: 'Mapping not found' });
-    await logAudit(req.db, req.user.id, 'DELETE', 'qbo_item_map', req.params.id, rows[0], null, req.ip);
-    res.json({ message: 'Mapping removed; lines already synced keep their allocation' });
-  } catch (e) { next(e); }
+    const id = uuid.parse(req.params.id);
+    const d = mappingPatchSchema.parse(req.body || {});
+    const mapping = await withTransaction(async (client) => {
+      const { rows: [before] } = await client.query('SELECT * FROM qbo_item_map WHERE id = $1 FOR UPDATE', [id]);
+      if (!before) throw httpError(404, 'Mapping not found');
+      const next = { ...before, ...d };
+      const { rows: [after] } = await client.query(
+        `UPDATE qbo_item_map SET recipe_id = $2, format = $3, unit_type = $4, qbo_item_name = $5, updated_at = NOW()
+          WHERE id = $1 RETURNING *`,
+        [id, next.recipe_id, next.format, next.unit_type, next.qbo_item_name]
+      );
+      await logAudit(client, req.user.id, 'UPDATE', 'qbo_item_map', id, before, after, req.ip);
+      return after;
+    });
+    res.json({ mapping, ...(await staleLines(req.db, id)) });
+  } catch (e) { handleError(e, res, next); }
+});
+
+// DELETE /api/qbo/item-mappings/:id — lines already synced keep their product and allocation.
+router.delete('/item-mappings/:id', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const id = uuid.parse(req.params.id);
+    const removed = await withTransaction(async (client) => {
+      const { rows } = await client.query('DELETE FROM qbo_item_map WHERE id = $1 RETURNING *', [id]);
+      if (!rows.length) throw httpError(404, 'Mapping not found');
+      const { rows: [{ n }] } = await client.query('SELECT COUNT(*)::int AS n FROM shipment_lines WHERE qbo_item_id = $1', [rows[0].qbo_item_id]);
+      await logAudit(client, req.user.id, 'DELETE', 'qbo_item_map', id, rows[0], null, req.ip);
+      return { mapping: rows[0], lines: n };
+    });
+    res.json({
+      message: 'Mapping removed; lines already synced keep their product and allocation',
+      lines_with_this_item: removed.lines
+    });
+  } catch (e) { handleError(e, res, next); }
+});
+
+// POST /api/qbo/item-mappings/:id/reapply[?dryRun=true] (also /item-map/:id/reapply) — put the corrected mapping on the
+// invoice lines synced from this QuickBooks item. Lines with no stock allocated are updated (recipe, size, unit, name)
+// and allocated oldest batch first; lines that already have allocations are returned as needs_unmap_first.
+router.post(['/item-mappings/:id/reapply', '/item-map/:id/reapply'], requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const id = uuid.parse(req.params.id);
+    const { dryRun } = z.object({ dryRun: z.enum(['true', 'false']).optional() }).parse(req.query);
+    const result = await reapplyMapping(req.db, id, { dryRun: dryRun === 'true', userId: req.user.id, ip: req.ip });
+    if (!result.dry_run) {
+      await logAudit(req.db, req.user.id, 'QBO_REAPPLY', 'qbo_item_map', id, null,
+        { updated: result.counts.updated, allocated: result.counts.allocated, needs_unmap_first: result.counts.needs_unmap_first }, req.ip);
+    }
+    res.json(result);
+  } catch (e) { handleError(e, res, next); }
 });
 
 // GET /api/qbo/sync-log (admin) — recent sync runs and per-invoice failures.
