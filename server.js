@@ -60,6 +60,7 @@ app.use('/api/lots', require('./routes/lots'));
 app.use('/api/recipes', require('./routes/recipes'));
 app.use('/api/batches', require('./routes/batches'));
 app.use('/api/planning', require('./routes/planning'));
+app.use('/api/forecast', require('./routes/forecast'));
 app.use('/api/shipments', require('./routes/shipments'));
 app.use('/api/inventory', require('./routes/inventory'));
 app.use('/api/recall', require('./routes/recall'));

@@ -3,7 +3,7 @@ const config = require('../config');
 
 const ROLE_DEFAULT_MENUS = {
   Administrator: config.menus,
-  'Production Operator': ['dashboard', 'ingredients_hub', 'receiving', 'recipes', 'production_planning', 'production', 'ready_to_ship', 'reports', 'wastage', 'help'],
+  'Production Operator': ['dashboard', 'ingredients_hub', 'receiving', 'recipes', 'production_planning', 'production', 'ready_to_ship', 'reports', 'wastage', 'future_forecast', 'help'],
   'Quality Assurance (QA)': ['dashboard', 'ingredients_hub', 'recipes', 'production', 'ready_to_ship', 'reports', 'wastage', 'recall', 'help'],
   'Shipping Clerk': ['dashboard', 'ready_to_ship', 'shipping', 'reports', 'recall', 'help'],
   'View-Only Guest': ['dashboard', 'ingredients_hub', 'ready_to_ship', 'reports', 'help'],
