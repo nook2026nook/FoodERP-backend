@@ -114,6 +114,13 @@ describe('POST /api/amazon/import/shipment-details', () => {
     expect(res.body).toMatchObject({ dry_run: false, attached: [], updated: [], skipped: [], unknown_pos: [] });
     expect(res.body.created).toHaveLength(1);
     expect(res.body.created[0]).toMatchObject({ arn: '48687702931', po_numbers: ['1MW49PJP'] });
+    expect(res.body.created[0].info).toEqual({
+      fc: 'YYZ7', vc_status: 'Pending pick up', requested_pickup_date: '2026-12-18', scheduled_pickup_date: '2026-12-18',
+      carrier: 'UNITED PARCEL SERVICE INC', total_cartons: 2, weight_lbs: 32, volume_cuft: 1
+    });
+    const list = (await api().get('/api/amazon/shipments').set(auth(clerk))).body;
+    expect(list[0]).toMatchObject({ arn: '48687702931', vc_status: 'Pending pick up', scheduled_pickup_date: '2026-12-18', total_cartons_vc: 2 });
+    expect(list[0].vc_imported_at).not.toBeNull();
     const [s] = await shipmentOf('48687702931');
     expect(s).toMatchObject({
       status: 'draft', ship_to_party_id: 'YYZ7', vc_status: 'Pending pick up', carrier: 'UNITED PARCEL SERVICE INC',
@@ -135,7 +142,7 @@ describe('POST /api/amazon/import/shipment-details', () => {
     const res = await post(clerk, REAL, '?dryRun=true');
     expect(res.status).toBe(200);
     expect(res.body.dry_run).toBe(true);
-    expect(res.body.created).toEqual([{ arn: '48687702931', shipment_id: null, po_numbers: ['1MW49PJP'] }]);
+    expect(res.body.created).toEqual([expect.objectContaining({ arn: '48687702931', shipment_id: null, po_numbers: ['1MW49PJP'] })]);
     expect((await shipmentOf('48687702931'))).toHaveLength(0);
     expect((await pool.query('SELECT COUNT(*)::int AS n FROM amazon_shipments')).rows[0].n).toBe(0);
     expect((await pool.query("SELECT COUNT(*)::int AS n FROM audit_log WHERE entity = 'amazon_shipment'")).rows[0].n).toBe(0);
@@ -179,7 +186,7 @@ describe('POST /api/amazon/import/shipment-details', () => {
     const wrong = (await api().post('/api/amazon/shipments').set(auth(clerk)).send({ po_numbers: ['1MW49PJP', 'OTHER'] })).body;
     const res = await post(clerk, REAL);
     expect(res.body.created).toHaveLength(0);
-    expect(res.body.attached).toEqual([{ arn: '48687702931', shipment_id: draft.id, po_numbers: ['1MW49PJP'] }]);
+    expect(res.body.attached).toEqual([expect.objectContaining({ arn: '48687702931', shipment_id: draft.id, po_numbers: ['1MW49PJP'] })]);
     expect((await shipmentOf('48687702931')).map((s) => s.id)).toEqual([draft.id]);
     expect((await pool.query('SELECT arn FROM amazon_shipments WHERE id = $1', [wrong.id])).rows[0].arn).toBeNull();
   });

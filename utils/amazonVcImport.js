@@ -142,6 +142,13 @@ async function importShipmentDetails(client, csv, { userId, ip }) {
   for (const g of groups) {
     const fc = fcOf(g.first['Ship to']);
     const fields = fieldsOf(g);
+    // What the preview screen shows for this ARN.
+    const info = {
+      fc, vc_status: fields.vc_status || null, requested_pickup_date: fields.requested_pickup_date || null,
+      scheduled_pickup_date: fields.scheduled_pickup_date || null, carrier: fields.carrier || null,
+      total_cartons: fields.total_cartons_vc ?? null, weight_lbs: fields.estimated_weight_lbs ?? null,
+      volume_cuft: fields.total_volume_cuft ?? null
+    };
     const knownPos = g.po_numbers.filter((p) => knownSet.has(p));
     g.po_numbers.filter((p) => !knownSet.has(p)).forEach((p) => unknown.add(p));
 
@@ -154,7 +161,7 @@ async function importShipmentDetails(client, csv, { userId, ip }) {
         const before = Object.fromEntries(changed.map((c) => [c, existing[c]]));
         const after = Object.fromEntries(changed.map((c) => [c, fields[c]]));
         await logAudit(client, userId, 'UPDATE', 'amazon_shipment', existing.id, before, { arn: g.arn, ...after, source: 'vc_import' }, ip);
-        result.updated.push({ arn: g.arn, shipment_id: existing.id, status: existing.status, changed });
+        result.updated.push({ arn: g.arn, shipment_id: existing.id, status: existing.status, changed, po_numbers: g.po_numbers, info });
       } else {
         // A draft for the same FC with exactly these POs and no ARN yet.
         let target = null;
@@ -173,21 +180,21 @@ async function importShipmentDetails(client, csv, { userId, ip }) {
         if (target) {
           await applyFields(client, target.id, g.arn, fields, g.rows);
           await logAudit(client, userId, 'UPDATE', 'amazon_shipment', target.id, { arn: null }, { arn: g.arn, ...fields, source: 'vc_import' }, ip);
-          result.attached.push({ arn: g.arn, shipment_id: target.id, po_numbers: g.po_numbers });
+          result.attached.push({ arn: g.arn, shipment_id: target.id, po_numbers: g.po_numbers, info });
         } else if (!knownPos.length) {
-          result.skipped.push({ arn: g.arn, reason: `None of its purchase orders (${g.po_numbers.join(', ')}) is in the ERP yet` });
+          result.skipped.push({ arn: g.arn, reason: `None of its purchase orders (${g.po_numbers.join(', ')}) is in the ERP yet`, po_numbers: g.po_numbers, info });
         } else {
           const id = await shipments.createShipment(client, knownPos, userId);
           await applyFields(client, id, g.arn, fields, g.rows);
           await logAudit(client, userId, 'CREATE', 'amazon_shipment', id, null, { arn: g.arn, po_numbers: knownPos, ...fields, source: 'vc_import' }, ip);
-          result.created.push({ arn: g.arn, shipment_id: id, po_numbers: knownPos });
+          result.created.push({ arn: g.arn, shipment_id: id, po_numbers: knownPos, info });
         }
       }
       await client.query('RELEASE SAVEPOINT vc_arn');
     } catch (e) {
       await client.query('ROLLBACK TO SAVEPOINT vc_arn');
       if (!e.status) throw e;
-      result.skipped.push({ arn: g.arn, reason: e.message });
+      result.skipped.push({ arn: g.arn, reason: e.message, po_numbers: g.po_numbers, info });
     }
   }
   result.unknown_pos = [...unknown].sort();

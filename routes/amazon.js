@@ -258,6 +258,7 @@ router.get('/shipments', async (req, res, next) => {
     }).parse(req.query);
     const { rows } = await req.db.query(
       `SELECT s.id, s.status, s.arn, s.ship_to_party_id, s.requested_pickup_date, s.carrier, s.mode,
+              s.vc_status, s.scheduled_pickup_date, s.total_cartons_vc, s.estimated_weight_lbs, s.total_volume_cuft, s.vc_imported_at,
               s.shipment_id, s.created_at, s.updated_at,
               ARRAY(SELECT p.po_number FROM amazon_shipment_pos sp JOIN amazon_purchase_orders p ON p.id = sp.po_id
                      WHERE sp.amazon_shipment_id = s.id ORDER BY p.po_number) AS po_numbers,
