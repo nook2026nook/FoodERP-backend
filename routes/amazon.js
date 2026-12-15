@@ -9,6 +9,8 @@ const { labelsHtml } = require('../utils/amazonLabels');
 const asn = require('../utils/amazonAsn');
 const { importShipmentDetails } = require('../utils/amazonVcImport');
 const { importPoItems } = require('../utils/amazonPoImport');
+const asnSheet = require('../utils/amazonAsnSheet');
+const { httpError } = require('../utils/stock');
 const { withTransaction } = require('../db');
 const { gs1CheckDigit } = require('../utils/sscc');
 
@@ -426,6 +428,70 @@ router.get('/shipments/:id/labels', async (req, res, next) => {
 router.get('/shipments/:id/asn-preview', async (req, res, next) => {
   try {
     res.json(await asn.previewAsn(req.db, uuid.parse(req.params.id)));
+  } catch (e) { handleError(e, res, next); }
+});
+
+// File mode, part 3: Amazon's own ASN spreadsheet (Vendor Central > Submit ASN > Use spreadsheet).
+// GET asn-sheet-prep: what to set in Vendor Central BEFORE downloading the template (carton count, tracking IDs).
+router.get('/shipments/:id/asn-sheet-prep', async (req, res, next) => {
+  try {
+    res.json(asnSheet.prep(await shipments.getShipment(req.db, uuid.parse(req.params.id))));
+  } catch (e) { handleError(e, res, next); }
+});
+
+// POST asn-spreadsheet?dryRun= { xlsx_base64 }: checks the downloaded template against the packed shipment.
+// dryRun writes nothing and returns the report. A real run saves the AMZNCC box codes (+ the ASN number if empty)
+// in one transaction and returns the filled .xlsx. The global carton ID type setting is never changed.
+// (The global JSON limit is 10 MB; the file itself is capped at 2 MB, about 2.8 MB as base64.)
+const sheetSchema = z.object({ xlsx_base64: z.string().min(1, 'The file is empty').max(2_800_000, 'The file is over 2 MB') });
+const AMZNCC_CODE = /^AMZNCC[A-Z0-9]{1,44}$/;
+const SHEET_STATUSES = ['draft', 'ready', 'asn_submitted', 'asn_accepted', 'asn_rejected'];
+router.post('/shipments/:id/asn-spreadsheet', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const id = uuid.parse(req.params.id);
+    const { xlsx_base64: b64 } = sheetSchema.parse(req.body || {});
+    const buffer = Buffer.from(b64.replace(/^data:[^,]*,/, ''), 'base64');
+    if (!buffer.length || buffer.length > 2 * 1024 * 1024) throw httpError(400, 'The file is empty or over 2 MB');
+    const template = asnSheet.readTemplate(buffer);
+    if (req.query.dryRun === 'true' || req.query.dryRun === '1') {
+      const s = await shipments.getShipment(req.db, id);
+      shipments.requireStatus(s, SHEET_STATUSES, 'fill the ASN spreadsheet');
+      const r = asnSheet.check(s, template);
+      return res.json({
+        dry_run: true, ok: r.errors.length === 0, asn_number: template.asn_number, boxes: template.boxes.length,
+        lines: template.rows.length, errors: r.errors, warnings: r.warnings, cartons: r.cartons
+      });
+    }
+    const filled = await withTransaction(async (client) => {
+      const locked = await shipments.loadShipment(client, id, { lock: true });
+      shipments.requireStatus(locked, SHEET_STATUSES, 'fill the ASN spreadsheet');
+      const s = await shipments.getShipment(client, id);
+      const out = asnSheet.fill(buffer, s, template); // throws 400 with the list when the check fails
+      const before = {}; const after = {};
+      const warnings = [];
+      s.cartons.forEach((c, i) => {
+        const code = template.boxes[i].amzncc.toUpperCase();
+        if (!AMZNCC_CODE.test(code)) { warnings.push(`Box ${i + 1}: ${code || '(empty)'} is not an AMZNCC code, not saved`); return; }
+        if (c.amazon_carton_id !== code) { before[c.carton_number] = c.amazon_carton_id; after[c.carton_number] = code; }
+      });
+      const changed = Object.keys(after).map(Number);
+      const idOf = new Map(s.cartons.map((c) => [c.carton_number, c.id]));
+      if (changed.length) { // free the old codes first so two cartons can swap codes
+        await client.query('UPDATE amazon_cartons SET amazon_carton_id = NULL WHERE id = ANY($1)', [changed.map((n) => idOf.get(n))]);
+        for (const n of changed) await client.query('UPDATE amazon_cartons SET amazon_carton_id = $2 WHERE id = $1', [idOf.get(n), after[n]]);
+      }
+      const asnSaved = !s.vc_asn;
+      await client.query(
+        `UPDATE amazon_shipments SET vc_asn = COALESCE(NULLIF(vc_asn, ''), $2), updated_at = NOW() WHERE id = $1`, [id, template.asn_number]
+      );
+      await logAudit(client, req.user.id, 'AMAZON_ASN_SHEET', 'amazon_shipment', id,
+        { amazon_carton_ids: before, vc_asn: s.vc_asn }, { source: 'asn_sheet', asn_number: template.asn_number, amazon_carton_ids: after, vc_asn_saved: asnSaved, warnings }, req.ip);
+      return out;
+    });
+    res.set({
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="ASN ${template.asn_number} filled.xlsx"`, 'Cache-Control': 'no-store'
+    }).send(filled);
   } catch (e) { handleError(e, res, next); }
 });
 
