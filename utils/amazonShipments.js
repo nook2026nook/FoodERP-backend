@@ -10,6 +10,7 @@
 const { httpError } = require('./stock');
 const { lockBatches, shippableStock, allocateLine, refreshShipStatus } = require('./finishedStock');
 const { BAGS_PER_BOX } = require('./production');
+const amazonClient = require('./amazonClient');
 const { nextSscc, ssccSettings, PREFIX_KEY, EXTENSION_KEY } = require('./sscc');
 
 const SHIP_FROM_KEY = 'amazon_ship_from';
@@ -17,6 +18,8 @@ const SHIP_FROM_PARTY_KEY = 'amazon_ship_from_party_id';
 const SELLING_PARTY_KEY = 'amazon_selling_party_id';
 const CARTON_ID_TYPE_KEY = 'amazon_carton_id_type';
 const CARTON_ID_TYPES = ['SSCC', 'AMZNCC'];
+const CONNECTION_MODE_KEY = 'amazon_connection_mode';
+const CONNECTION_MODES = ['api', 'file'];
 const GRAMS_PER_LB = 453.59237;
 
 // Client: one Amazon unit = one single bag; an Amazon case holds unit_size units (bags).
@@ -47,8 +50,13 @@ const limitOf = (item) => item.accepted_qty ?? item.ordered_qty ?? 0;
 const cartonSizeOf = (item) => (item.ordered_unit === 'Cases' ? 1 : item.units_per_case || 12);
 const itemLabel = (i) => `PO ${i.po_number} item ${i.item_seq}${i.vendor_sku ? ` (${i.vendor_sku})` : ''}`;
 
+/** Saved mode; unset = 'api' once the SP-API keys are set, else 'file' (Vendor Central exports). */
+function connectionMode(saved) {
+  return CONNECTION_MODES.includes(saved) ? saved : (amazonClient.isConfigured() ? 'api' : 'file');
+}
+
 async function getSettings(db) {
-  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHIP_FROM_KEY, SHIP_FROM_PARTY_KEY, SELLING_PARTY_KEY, CARTON_ID_TYPE_KEY]]);
+  const { rows } = await db.query('SELECT key, value FROM app_settings WHERE key = ANY($1)', [[SHIP_FROM_KEY, SHIP_FROM_PARTY_KEY, SELLING_PARTY_KEY, CARTON_ID_TYPE_KEY, CONNECTION_MODE_KEY]]);
   const v = Object.fromEntries(rows.map((r) => [r.key, r.value]));
   // Vendor codes seen on POs: the selling party used when the setting is empty.
   const { rows: parties } = await db.query(
@@ -64,6 +72,7 @@ async function getSettings(db) {
     amazon_ship_from_party_id: v[SHIP_FROM_PARTY_KEY] || null,
     amazon_selling_party_id: v[SELLING_PARTY_KEY] || null,
     amazon_carton_id_type: CARTON_ID_TYPES.includes(v[CARTON_ID_TYPE_KEY]) ? v[CARTON_ID_TYPE_KEY] : 'SSCC',
+    amazon_connection_mode: connectionMode(v[CONNECTION_MODE_KEY]),
     fc_transit_days: transit,
     po_selling_party_ids: parties.map((p) => p.selling_party_id),
     po_fc_codes: fcs.map((f) => f.ship_to_party_id)
@@ -73,7 +82,7 @@ async function getSettings(db) {
 async function saveSettings(db, {
   ship_from: shipFrom, gs1_company_prefix: prefix, sscc_extension_digit: ext,
   amazon_ship_from_party_id: shipFromParty, amazon_selling_party_id: sellingParty,
-  amazon_carton_id_type: cartonIdType, fc_transit_days: transitDays
+  amazon_carton_id_type: cartonIdType, amazon_connection_mode: connectionModeIn, fc_transit_days: transitDays
 }) {
   const put = (key, value) => db.query(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW())
@@ -85,6 +94,7 @@ async function saveSettings(db, {
   if (shipFromParty !== undefined) await put(SHIP_FROM_PARTY_KEY, shipFromParty || null);
   if (sellingParty !== undefined) await put(SELLING_PARTY_KEY, sellingParty || null);
   if (cartonIdType !== undefined) await put(CARTON_ID_TYPE_KEY, cartonIdType);
+  if (connectionModeIn !== undefined) await put(CONNECTION_MODE_KEY, connectionModeIn);
   // The list replaces the table: an FC left out has no transit days any more.
   if (transitDays !== undefined) {
     await db.query('DELETE FROM amazon_fc_transit_days');
@@ -647,5 +657,5 @@ async function autoPack(client, id) {
 module.exports = {
   getSettings, saveSettings, createShipment, updateHeader, saveCartons, markReady, backToDraft, reopenRejected,
   cancelShipment, getShipment, batchSuggestions, loadShipment, requireStatus, netWeightLbs, autoPack, setCartonCodes,
-  cartonSizeOf, CARTON_ID_TYPES
+  cartonSizeOf, CARTON_ID_TYPES, CONNECTION_MODES
 };

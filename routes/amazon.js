@@ -7,6 +7,7 @@ const { syncPurchaseOrders } = require('../utils/amazonSync');
 const shipments = require('../utils/amazonShipments');
 const { labelsHtml } = require('../utils/amazonLabels');
 const asn = require('../utils/amazonAsn');
+const { importShipmentDetails } = require('../utils/amazonVcImport');
 const { withTransaction } = require('../db');
 const { gs1CheckDigit } = require('../utils/sscc');
 
@@ -54,8 +55,34 @@ router.get('/status', async (req, res, next) => {
               (SELECT COUNT(*)::int FROM amazon_po_items) AS items,
               (SELECT COUNT(*)::int FROM amazon_po_items WHERE recipe_id IS NULL) AS unmapped_items`
     );
-    res.json({ configured: amazonClient.isConfigured(), last_sync: last || null, counts });
+    const { amazon_connection_mode: mode } = await shipments.getSettings(req.db);
+    res.json({ configured: amazonClient.isConfigured(), connection_mode: mode, last_sync: last || null, counts });
   } catch (e) { next(e); }
+});
+
+// POST /api/amazon/import/shipment-details?dryRun=true { csv }: file mode. The Vendor Central
+// Shipments export: attaches ARNs to drafts, updates known ARNs, creates drafts for known POs.
+// Never touches cartons, stock or status. dryRun runs everything, then rolls back.
+const importSchema = z.object({ csv: z.string().min(1, 'The file is empty').max(2 * 1024 * 1024, 'The file is over 2 MB') });
+class DryRunDone { constructor(result) { this.result = result; } }
+router.post('/import/shipment-details', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const { csv } = importSchema.parse(req.body || {});
+    const dryRun = req.query.dryRun === 'true' || req.query.dryRun === '1';
+    let result;
+    try {
+      result = await withTransaction(async (client) => {
+        const r = await importShipmentDetails(client, csv, { userId: req.user.id, ip: req.ip });
+        if (dryRun) throw new DryRunDone(r);
+        return r;
+      });
+    } catch (e) {
+      if (!(e instanceof DryRunDone)) throw e;
+      result = e.result;
+    }
+    if (dryRun) result.created.forEach((c) => { c.shipment_id = null; }); // rolled back: no real id
+    res.json({ dry_run: dryRun, ...result });
+  } catch (e) { handleError(e, res, next); }
 });
 
 // POST /api/amazon/sync { changed_after? }: pull purchase orders from Amazon.
@@ -209,6 +236,8 @@ const settingsSchema = z.object({
   amazon_ship_from_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
   amazon_selling_party_id: z.string().trim().regex(/^[A-Za-z0-9]{1,50}$/, 'Party IDs are letters and digits').nullable().optional(),
   amazon_carton_id_type: z.enum(shipments.CARTON_ID_TYPES).optional(),
+  // 'file': work from Vendor Central exports; 'api': from the SP-API.
+  amazon_connection_mode: z.enum(shipments.CONNECTION_MODES).optional(),
   // Replaces the whole list: transit days from us to each FC (estimated delivery = ship date + days).
   fc_transit_days: z.array(z.object({
     fc_code: z.string().trim().toUpperCase().regex(/^[A-Z0-9]{2,20}$/, 'FC codes are letters and digits'),
