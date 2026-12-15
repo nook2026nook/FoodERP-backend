@@ -50,7 +50,9 @@ function publicUser(row) {
     name: row.full_name,
     role: row.role,
     allowedMenus: resolveUserAllowedMenus(row),
-    forcePasswordReset: row.force_password_reset
+    forcePasswordReset: row.force_password_reset,
+    // The user's own sidebar order (menu ids), or null for the default order. Display only: never grants access.
+    menu_order: row.menu_order || null
   };
 }
 
@@ -58,7 +60,7 @@ router.post('/login', loginLimiter, async (req, res, next) => {
   try {
     const { email, password } = loginSchema.parse(req.body);
     const { rows } = await req.db.query(
-      `SELECT id, email, password_hash, full_name, role, active, allowed_menus, force_password_reset
+      `SELECT id, email, password_hash, full_name, role, active, allowed_menus, force_password_reset, menu_order
          FROM users WHERE lower(email) = lower($1)`,
       [email]
     );
@@ -86,7 +88,7 @@ router.post('/login', loginLimiter, async (req, res, next) => {
 router.get('/me', authenticate, async (req, res, next) => {
   try {
     const { rows } = await req.db.query(
-      `SELECT id, email, full_name, role, active, allowed_menus, force_password_reset
+      `SELECT id, email, full_name, role, active, allowed_menus, force_password_reset, menu_order
          FROM users WHERE id = $1`, [req.user.id]
     );
     if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
