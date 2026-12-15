@@ -25,7 +25,9 @@ function parseVcDate(text) {
   if (!s) return null;
   let y; let m; let d;
   const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const dmy = s.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/); // 07-Dec-2026 (PO items export)
   if (iso) [, y, m, d] = iso.map(Number);
+  else if (dmy && MONTHS[dmy[2].toLowerCase()]) { y = Number(dmy[3]); m = MONTHS[dmy[2].toLowerCase()]; d = Number(dmy[1]); }
   else {
     const t = s.match(/([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})/);
     if (!t || !MONTHS[t[1].toLowerCase()]) return null;

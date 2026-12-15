@@ -8,6 +8,7 @@ const shipments = require('../utils/amazonShipments');
 const { labelsHtml } = require('../utils/amazonLabels');
 const asn = require('../utils/amazonAsn');
 const { importShipmentDetails } = require('../utils/amazonVcImport');
+const { importPoItems } = require('../utils/amazonPoImport');
 const { withTransaction } = require('../db');
 const { gs1CheckDigit } = require('../utils/sscc');
 
@@ -20,6 +21,13 @@ function handleError(e, res, next) {
   if (e.code === '23503') return res.status(400).json({ error: 'Recipe not found' });
   if (e.constraint === 'uq_amazon_cartons_amazon_carton_id') return res.status(409).json({ error: 'That Amazon carton ID is already on another carton' });
   return next(e);
+}
+
+// Suggestion only, from the model number: AMZA = 575g, AMZB = 312g, AMZGFD (gluten free) = none. Bags only.
+function suggestMapping(sku) {
+  const s = String(sku || '').toUpperCase();
+  const format = s.startsWith('AMZGFD') ? null : s.startsWith('AMZA') ? '575g' : s.startsWith('AMZB') ? '312g' : null;
+  return { suggested_format: format, suggested_unit_type: 'bag' };
 }
 
 const syncSchema = z.object({ changed_after: z.string().datetime({ offset: true }).optional() });
@@ -85,6 +93,36 @@ router.post('/import/shipment-details', requireEdit('shipping'), async (req, res
   } catch (e) { handleError(e, res, next); }
 });
 
+// POST /api/amazon/import/po-items?dryRun=true { csv }: file mode. The Vendor Central "Export PO items to CSV"
+// file creates / updates POs and their items (no API needed). A real run is logged in amazon_sync_log.
+router.post('/import/po-items', requireEdit('shipping'), async (req, res, next) => {
+  try {
+    const { csv } = importSchema.parse(req.body || {});
+    const dryRun = req.query.dryRun === 'true' || req.query.dryRun === '1';
+    const run = (client) => importPoItems(client, csv, { userId: req.user.id, ip: req.ip, dryRun });
+    if (dryRun) {
+      let result;
+      try {
+        await withTransaction(async (client) => { throw new DryRunDone(await run(client)); });
+      } catch (e) {
+        if (!(e instanceof DryRunDone)) throw e;
+        result = e.result;
+      }
+      return res.json(result);
+    }
+    const { rows: [log] } = await req.db.query("INSERT INTO amazon_sync_log (kind) VALUES ('po_file_import') RETURNING id");
+    try {
+      const result = await withTransaction(run);
+      await req.db.query('UPDATE amazon_sync_log SET finished_at = NOW(), ok = true, counts = $2 WHERE id = $1',
+        [log.id, { ...result.totals, created: result.created.length, updated: result.updated.length, skipped: result.skipped.length, unmapped_skus: result.unmapped_skus.map((u) => u.vendor_sku) }]);
+      res.json(result);
+    } catch (e) {
+      await req.db.query('UPDATE amazon_sync_log SET finished_at = NOW(), ok = false, error = $2 WHERE id = $1', [log.id, e.message]);
+      throw e;
+    }
+  } catch (e) { handleError(e, res, next); }
+});
+
 // POST /api/amazon/sync { changed_after? }: pull purchase orders from Amazon.
 router.post('/sync', requireEdit('shipping'), async (req, res, next) => {
   try {
@@ -105,7 +143,7 @@ router.get('/purchase-orders', async (req, res, next) => {
     const { rows } = await req.db.query(
       `SELECT po.id, po.po_number, po.po_state, po.po_date, po.ship_window_start, po.ship_window_end,
               po.cancel_deadline, po.ship_to_party_id, po.selling_party_id, po.freight_terms, po.payment_terms,
-              po.last_changed_at, po.synced_at,
+              po.last_changed_at, po.synced_at, po.vc_status, po.source, po.vc_imported_at,
               COUNT(i.id)::int AS item_count,
               COUNT(i.id) FILTER (WHERE i.recipe_id IS NULL)::int AS unmapped_count,
               COUNT(i.id) FILTER (WHERE i.recipe_id IS NULL) = 0 AS all_mapped
@@ -128,13 +166,15 @@ router.get('/purchase-orders/:poNumber', async (req, res, next) => {
     const poNumber = poNumberSchema.parse(req.params.poNumber);
     const { rows: [po] } = await req.db.query(
       `SELECT id, po_number, po_state, po_date, ship_window_start, ship_window_end, cancel_deadline,
-              ship_to_party_id, selling_party_id, freight_terms, payment_terms, last_changed_at, synced_at
+              ship_to_party_id, selling_party_id, freight_terms, payment_terms, last_changed_at, synced_at,
+              vc_status, source, vc_imported_at
          FROM amazon_purchase_orders WHERE po_number = $1`, [poNumber]
     );
     if (!po) return res.status(404).json({ error: 'Purchase order not found' });
     const { rows: items } = await req.db.query(
       `SELECT i.id, i.item_seq, i.asin, i.vendor_sku, i.external_id, i.ordered_qty, i.ordered_unit,
               i.ordered_unit_size, i.accepted_qty, i.net_cost, i.currency,
+              i.product_name, i.external_id_type, i.availability, i.asn_qty, i.received_qty, i.cancelled_qty, i.remaining_qty, i.expected_date,
               i.recipe_id, r.name AS recipe_name, i.format, i.unit_type, m.upc, m.units_per_case
          FROM amazon_po_items i LEFT JOIN recipes r ON r.id = i.recipe_id
          LEFT JOIN amazon_item_map m ON m.vendor_sku = i.vendor_sku
@@ -152,7 +192,16 @@ router.get('/item-map', requireAdmin, async (req, res, next) => {
       `SELECT m.*, r.name AS recipe_name FROM amazon_item_map m JOIN recipes r ON r.id = m.recipe_id
         ORDER BY m.vendor_sku`
     );
-    res.json(rows);
+    // ?unmapped=true: also the SKUs seen on PO items that have no mapping, with a suggestion only (never saved).
+    if (req.query.unmapped !== 'true') return res.json(rows);
+    const { rows: seen } = await req.db.query(
+      `SELECT DISTINCT ON (i.vendor_sku) i.vendor_sku, i.asin, i.product_name, i.external_id
+         FROM amazon_po_items i
+        WHERE i.vendor_sku IS NOT NULL AND i.recipe_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM amazon_item_map m WHERE m.vendor_sku = i.vendor_sku)
+        ORDER BY i.vendor_sku, i.created_at DESC`
+    );
+    res.json({ mappings: rows, unmapped: seen.map((u) => ({ ...u, ...suggestMapping(u.vendor_sku) })) });
   } catch (e) { next(e); }
 });
 

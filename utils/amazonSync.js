@@ -36,14 +36,14 @@ async function saveOrder(order, unmapped) {
   return withTransaction(async (client) => {
     const { rows: [po] } = await client.query(
       `INSERT INTO amazon_purchase_orders (po_number, po_state, po_date, ship_window_start, ship_window_end,
-         ship_to_party_id, selling_party_id, freight_terms, payment_terms, raw, last_changed_at, synced_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+         ship_to_party_id, selling_party_id, freight_terms, payment_terms, raw, last_changed_at, synced_at, source)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW(),'api')
        ON CONFLICT (po_number) DO UPDATE SET
          po_state = EXCLUDED.po_state, po_date = EXCLUDED.po_date,
          ship_window_start = EXCLUDED.ship_window_start, ship_window_end = EXCLUDED.ship_window_end,
          ship_to_party_id = EXCLUDED.ship_to_party_id, selling_party_id = EXCLUDED.selling_party_id,
          freight_terms = EXCLUDED.freight_terms, payment_terms = EXCLUDED.payment_terms, raw = EXCLUDED.raw,
-         last_changed_at = EXCLUDED.last_changed_at, synced_at = NOW(), updated_at = NOW()
+         last_changed_at = EXCLUDED.last_changed_at, synced_at = NOW(), source = 'api', updated_at = NOW()
        RETURNING id`,
       [order.purchaseOrderNumber, order.purchaseOrderState, d.purchaseOrderDate || null, shipStart, shipEnd,
         d.shipToParty?.partyId || null, d.sellingParty?.partyId || null,

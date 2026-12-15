@@ -234,3 +234,9 @@ describe('POST /api/amazon/import/shipment-details', () => {
     expect(s.carrier_scac).toBe('UPSN'); // column default kept
   });
 });
+
+describe('DD-Mon-YYYY dates in the shipment details parser', () => {
+  test('07-Dec-2026', () => {
+    expect(parseVcDate('07-Dec-2026')).toBe('2026-12-07');
+  });
+});
