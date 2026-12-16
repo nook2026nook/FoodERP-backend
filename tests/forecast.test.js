@@ -211,6 +211,8 @@ beforeAll(async () => {
   guest = await userToken('View-Only Guest');
   custom = await userToken('Custom Staff');
   qa = await userToken('Quality Assurance (QA)');
+  await pool.query(`INSERT INTO users (id, email, password_hash, full_name, role, allowed_menus)
+    VALUES ('00000000-0000-4000-8000-000000000001','g@test.local','not-used','G','Custom Staff','{dashboard,future_forecast}')`);
   granted = jwt.sign({ id: '00000000-0000-4000-8000-000000000001', email: 'g@test.local', name: 'G', role: 'Custom Staff', allowedMenus: ['dashboard', 'future_forecast'] }, config.jwtSecret);
 
   ids.honey = (await pool.query("INSERT INTO recipes (name, total_baking_grams, wastage_percent) VALUES ('Honey Almond', 10000, 0) RETURNING id")).rows[0].id;

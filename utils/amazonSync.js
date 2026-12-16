@@ -57,6 +57,16 @@ async function saveOrder(order, unmapped) {
     );
     const mapBySku = new Map(maps.map((m) => [m.vendor_sku, m]));
 
+    // Lines imported from the Vendor Central file use the SKU as item_seq: re-key them so they are
+    // updated, not duplicated (cartons point at the row id, which stays).
+    for (const item of items) {
+      if (!item.vendorProductIdentifier) continue;
+      await client.query(
+        `UPDATE amazon_po_items SET item_seq = $3 WHERE po_id = $1 AND vendor_sku = $2 AND item_seq = $2
+            AND NOT EXISTS (SELECT 1 FROM amazon_po_items x WHERE x.po_id = $1 AND x.item_seq = $3)`,
+        [po.id, item.vendorProductIdentifier, String(item.itemSequenceNumber)]);
+    }
+
     // Items Amazon no longer sends go, unless a carton already holds them (the FK keeps those).
     await client.query(
       `DELETE FROM amazon_po_items i WHERE i.po_id = $1 AND NOT (i.item_seq = ANY($2::text[]))

@@ -55,7 +55,7 @@ test('a fresh token is used without refreshing', async () => {
   expect(OAuthClient.refreshUsingToken).not.toHaveBeenCalled();
 });
 
-test('tokens saved under an old TOKEN_ENCRYPTION_KEY count as disconnected and are removed', async () => {
+test('tokens saved under another TOKEN_ENCRYPTION_KEY count as disconnected but are kept', async () => {
   const realKey = process.env.TOKEN_ENCRYPTION_KEY;
   process.env.TOKEN_ENCRYPTION_KEY = 'ab'.repeat(32); // the "old" key
   const oldAccess = encrypt('a');
@@ -69,6 +69,6 @@ test('tokens saved under an old TOKEN_ENCRYPTION_KEY count as disconnected and a
   );
 
   expect(await qboClient.connection(pool)).toBeNull();
-  expect((await pool.query('SELECT COUNT(*)::int AS n FROM qbo_auth_tokens')).rows[0].n).toBe(0);
+  expect((await pool.query('SELECT COUNT(*)::int AS n FROM qbo_auth_tokens')).rows[0].n).toBe(1);
   await expect(qboClient.api(pool).query('SELECT * FROM Invoice')).rejects.toMatchObject({ status: 409 });
 });

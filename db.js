@@ -13,7 +13,7 @@ const pool = new Pool({
   idleTimeoutMillis: 30000
 });
 
-pool.on('error', (err) => logger.error({ err }, 'Unexpected postgres pool error'));
+pool.on('error', (err) => logger.error({ err: err.message }, 'Unexpected postgres pool error'));
 
 // Express middleware: attach a pooled client as req.db
 function attachDb(req, res, next) {

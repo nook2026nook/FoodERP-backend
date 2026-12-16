@@ -67,15 +67,21 @@ async function deductStage(client, batchId, stage, requirements, splits, ignoreM
   }
   const moves = [...perLot.values()].sort((a, b) => a.lot_id.localeCompare(b.lot_id));
 
+  const { rows: [batch] } = await client.query('SELECT production_date FROM production_batches WHERE id = $1', [batchId]);
   for (const m of moves) {
     const { rows } = await client.query(
-      'SELECT id, lot_number, item_id, remaining_quantity FROM warehouse_lots WHERE id = $1 FOR UPDATE',
+      'SELECT id, lot_number, item_id, remaining_quantity, expiry_date FROM warehouse_lots WHERE id = $1 FOR UPDATE',
       [m.lot_id]
     );
     const lot = rows[0];
     const item = required.get(m.item_id);
     if (!lot) throw httpError(400, `A lot chosen for ${item.item_name} no longer exists`);
     if (lot.item_id !== m.item_id) throw httpError(400, `Lot ${lot.lot_number} is not a lot of ${item.item_name}`);
+
+    // DATE columns arrive as 'YYYY-MM-DD', so they compare as text.
+    if (lot.expiry_date && lot.expiry_date < batch.production_date) {
+      throw httpError(409, `Lot ${lot.lot_number} (${item.item_name}) expired on ${lot.expiry_date}, before the production date`);
+    }
 
     const qty = ROUND(m.quantity);
     const available = Number(lot.remaining_quantity);

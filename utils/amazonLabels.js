@@ -61,6 +61,7 @@ function cartonIdBlock(carton, idType) {
 function labelHtml(s, carton, n, total, shipFrom, idType) {
   const poNumbers = [...new Set(carton.items.map((l) => l.po_number))];
   const upcs = [...new Set(carton.items.map((l) => l.upc || l.vendor_sku || '—'))];
+  const codeTitle = carton.items.every((l) => l.upc) ? 'UPC' : 'UPC / SKU';
   const qty = carton.items.reduce((a, l) => a + unitsOf(l), 0);
   const rows = carton.items.map((l) => `
         <tr><td>${esc(l.vendor_sku || '—')} ${esc(l.asin || '')}</td><td>${esc(unitsOf(l))}</td>
@@ -76,7 +77,7 @@ function labelHtml(s, carton, n, total, shipFrom, idType) {
         ${s.arn ? `<div class="k">ARN ${esc(s.arn)}</div>` : ''}</div>
     </div>
     <div class="row">
-      <div><div class="k">UPC</div><div class="mid">${upcs.map(esc).join('<br>')}</div></div>
+      <div><div class="k">${codeTitle}</div><div class="mid">${upcs.map(esc).join('<br>')}</div></div>
       <div style="flex:0 0 24mm"><div class="k">Qty</div><div class="big">${qty}</div></div>
       <div style="flex:0 0 30mm"><div class="k">Carton#</div><div class="mid">${n} of ${total}</div></div>
     </div>

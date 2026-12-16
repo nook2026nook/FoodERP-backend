@@ -106,12 +106,18 @@ app.use((err, req, res, next) => {
     });
   }
 
+  // Text that isn't a UUID / number / date, or a number too large for its column.
+  if (['22P02', '22003', '22007', '22008'].includes(err.code)) {
+    return res.status(400).json({ error: 'Invalid value: check the numbers, dates and ids entered' });
+  }
+
   // Don't expose internal errors in production
-  const message = process.env.NODE_ENV === 'production'
+  const status = err.status || 500;
+  const message = process.env.NODE_ENV === 'production' && status >= 500
     ? 'Internal server error'
     : err.message;
 
-  res.status(err.status || 500).json({ error: message });
+  res.status(status).json({ error: message });
 });
 
 // 404 handler for API routes

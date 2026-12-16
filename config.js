@@ -8,12 +8,21 @@ function required(name) {
   return v;
 }
 
+// No built-in secret outside tests: anyone could read it in the source and sign an admin token.
+function jwtSecret() {
+  const v = process.env.JWT_SECRET;
+  if (!v && process.env.NODE_ENV !== 'test') throw new Error('Missing required environment variable: JWT_SECRET');
+  // Warn only: refusing a short secret could stop a working deployment.
+  if (v && v.length < 32) console.warn('JWT_SECRET is shorter than 32 characters; set a longer one');
+  return v || 'test-only-secret';
+}
+
 module.exports = {
   env: process.env.NODE_ENV || 'development',
   isProd: process.env.NODE_ENV === 'production',
   port: parseInt(process.env.PORT || '5000', 10),
   databaseUrl: required('DATABASE_URL'),
-  jwtSecret: process.env.JWT_SECRET || 'dev-only-insecure-secret-change-me',
+  jwtSecret: jwtSecret(),
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '8h',
   tokenEncryptionKey: process.env.TOKEN_ENCRYPTION_KEY,
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:3000',

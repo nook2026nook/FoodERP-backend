@@ -7,11 +7,14 @@ const { withTransaction } = require('../db');
 const router = express.Router();
 router.use(authenticate, requireMenuAccess('receiving', 'ingredients_hub'));
 
+// A day of slack for time zones ahead of the server.
+const notFuture = (d) => d <= new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
 const receiveSchema = z.object({
   supplier_id: z.string().uuid(),
   po_number: z.string().max(100).optional().nullable(),
   dock_temp: z.string().max(30).optional().nullable(),
-  received_at: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  received_at: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(notFuture, 'Received date cannot be in the future').optional(),
   items: z.array(z.object({
     item_id: z.string().uuid(),
     lot_number: z.string().trim().min(1).max(100),
@@ -27,7 +30,7 @@ const editSchema = z.object({
   po_number: z.string().max(100).nullable().optional(),
   dock_temp: z.string().max(30).nullable().optional(),
   expiry_date: z.string().nullable().optional(),
-  received_at: z.string().optional(),
+  received_at: z.string().refine(notFuture, 'Received date cannot be in the future').optional(),
   remaining_quantity: z.number().min(0).optional()
 });
 
@@ -105,6 +108,17 @@ router.post('/receive', requireEdit('receiving'), async (req, res, next) => {
         const i = item.rows[0];
         const total = Number((line.packs_received * Number(i.unit_pack_size)).toFixed(4));
 
+        // Same delivery line saved moments ago = a double click or retry, not a second delivery.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`lot:${line.item_id}:${line.lot_number}`]);
+        const twin = await client.query(
+          `SELECT 1 FROM warehouse_lots WHERE item_id = $1 AND supplier_id = $2 AND lot_number = $3 AND total_quantity = $4
+              AND created_at > NOW() - INTERVAL '60 seconds' AND created_at <> NOW()`,
+          [line.item_id, data.supplier_id, line.lot_number, total]);
+        if (twin.rows.length) {
+          const err = new Error(`Lot ${line.lot_number} was just received. If this is a second delivery, wait a minute and save again.`);
+          err.status = 409; throw err;
+        }
+
         const ins = await client.query(
           `INSERT INTO warehouse_lots
              (lot_number, item_id, supplier_id, po_number, dock_temp, packs_received,
@@ -133,14 +147,6 @@ router.post('/receive', requireEdit('receiving'), async (req, res, next) => {
 router.put('/:id', requireEdit('receiving'), async (req, res, next) => {
   try {
     const d = editSchema.parse(req.body);
-    const before = await req.db.query('SELECT * FROM warehouse_lots WHERE id = $1', [req.params.id]);
-    if (!before.rows.length) return res.status(404).json({ error: 'Lot not found' });
-
-    const current = before.rows[0];
-    if (d.remaining_quantity !== undefined && d.remaining_quantity > Number(current.total_quantity)) {
-      return res.status(400).json({ error: 'Remaining quantity cannot exceed the received quantity' });
-    }
-
     const map = {
       lot_number: 'lot_number', po_number: 'po_number', dock_temp: 'dock_temp',
       expiry_date: 'expiry_date', received_at: 'received_at', remaining_quantity: 'remaining_quantity'
@@ -152,13 +158,29 @@ router.put('/:id', requireEdit('receiving'), async (req, res, next) => {
     if (!sets.length) return res.status(400).json({ error: 'No fields to update' });
 
     values.push(req.params.id);
-    const { rows } = await req.db.query(
-      `UPDATE warehouse_lots SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`, values
-    );
-    await logAudit(req.db, req.user.id, 'UPDATE', 'warehouse_lot', req.params.id, current, rows[0], req.ip);
-    res.json(rows[0]);
+    const saved = await withTransaction(async (client) => {
+      const { rows: [current] } = await client.query('SELECT * FROM warehouse_lots WHERE id = $1 FOR UPDATE', [req.params.id]);
+      if (!current) { const err = new Error('Lot not found'); err.status = 404; throw err; }
+      if (d.remaining_quantity !== undefined && d.remaining_quantity > Number(current.remaining_quantity)) {
+        // Raising the balance may only undo a count correction, never exceed what production has not used.
+        const { rows: [{ used }] } = await client.query(
+          'SELECT COALESCE(SUM(quantity), 0) AS used FROM batch_lot_allocations WHERE lot_id = $1', [current.id]);
+        const unused = Number((Number(current.total_quantity) - Number(used)).toFixed(4));
+        if (d.remaining_quantity > unused + 0.0001) {
+          const err = new Error(`Only ${Math.max(0, unused)} of this lot has not been used in production. To add stock, receive it as a new lot.`);
+          err.status = 400; throw err;
+        }
+      }
+      const { rows: [after] } = await client.query(
+        `UPDATE warehouse_lots SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`, values
+      );
+      await logAudit(client, req.user.id, 'UPDATE', 'warehouse_lot', req.params.id, current, after, req.ip);
+      return after;
+    });
+    res.json(saved);
   } catch (e) {
     if (e instanceof z.ZodError) return res.status(400).json({ error: 'Invalid input', details: e.errors });
+    if (e.status) return res.status(e.status).json({ error: e.message });
     if (e.code === '23505') return res.status(409).json({ error: 'A lot with that lot number already exists for this item' });
     next(e);
   }

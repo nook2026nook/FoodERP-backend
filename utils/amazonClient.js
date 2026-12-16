@@ -24,8 +24,11 @@ function isConfigured() {
   return Boolean(a.clientId && a.clientSecret && a.refreshToken);
 }
 
+const timedFetch = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(30000) })
+  .catch(() => { throw amazonError(502, 'Could not reach Amazon; try again in a few minutes'); });
+
 async function fetchToken() {
-  const res = await fetch(LWA_URL, {
+  const res = await timedFetch(LWA_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -66,7 +69,7 @@ async function request(method, path, { query, body } = {}) {
   }
   let refreshedToken = false;
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(url, {
+    const res = await timedFetch(url, {
       method,
       headers: {
         'x-amz-access-token': await getAccessToken(),

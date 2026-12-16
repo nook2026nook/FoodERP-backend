@@ -26,13 +26,17 @@ const backToApp = (params) => `${config.frontendUrl}/?${new URLSearchParams(para
 // No JWT on this request, so the one-time `state` from /connect-url is what proves it.
 router.get('/callback', async (req, res) => {
   try {
-    const { rows } = await req.db.query("DELETE FROM app_settings WHERE key = 'qbo_oauth_state' RETURNING value");
+    const { rows } = await req.db.query("SELECT value FROM app_settings WHERE key = 'qbo_oauth_state'");
     const saved = rows[0] ? JSON.parse(rows[0].value) : null;
     const given = Buffer.from(String(req.query.state || ''));
     const expected = Buffer.from(String(saved?.state || ''));
     const valid = saved && Date.now() < saved.expires_at
       && given.length === expected.length && crypto.timingSafeEqual(given, expected);
-    if (!valid) return res.redirect(backToApp({ qbo: 'error', message: 'The connection link expired or was already used. Try Connect again.' }));
+    const expired = () => res.redirect(backToApp({ qbo: 'error', message: 'The connection link expired or was already used. Try Connect again.' }));
+    if (!valid) return expired();
+    // Used up only by the matching state, so a stranger's request can't cancel a pending connect.
+    const used = await req.db.query("DELETE FROM app_settings WHERE key = 'qbo_oauth_state' AND value = $1", [rows[0].value]);
+    if (!used.rowCount) return expired();
     if (req.query.error) return res.redirect(backToApp({ qbo: 'error', message: `QuickBooks: ${req.query.error}` }));
 
     const realmId = await qboClient.exchangeCode(req.db, req.originalUrl, req.query.realmId);

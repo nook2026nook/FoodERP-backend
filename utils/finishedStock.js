@@ -17,14 +17,15 @@ async function lockBatches(client, batchIds) {
 }
 
 /** Shippable stock of one recipe/format, oldest batch first. */
-async function shippableStock(client, recipeId, format, batchId = null) {
+async function shippableStock(client, recipeId, format, batchId = null, shipDate = null) {
   const { rows } = await client.query(
     `SELECT batch_id, batch_number, production_date, best_before_date, status, boxes_on_hand, bags_on_hand
        FROM batch_finished_stock
       WHERE recipe_id = $1 AND format = $2 AND status = ANY($3::text[])
         AND ($4::uuid IS NULL OR batch_id = $4)
+        AND (best_before_date IS NULL OR best_before_date >= COALESCE($5::date, CURRENT_DATE))
       ORDER BY production_date ASC, batch_number ASC`,
-    [recipeId, format, SHIPPABLE, batchId]
+    [recipeId, format, SHIPPABLE, batchId, shipDate]
   );
   return rows.map(r => ({ ...r, boxes_on_hand: Number(r.boxes_on_hand), bags_on_hand: Number(r.bags_on_hand) }));
 }
@@ -75,7 +76,7 @@ function planAllocation(stock, unitType, quantity, label) {
  */
 async function allocateLine(client, lineId, { batchId = null, userId = null, strict = false, method = 'fifo' } = {}) {
   const { rows } = await client.query(
-    `SELECT l.*, r.name AS recipe_name,
+    `SELECT l.*, r.name AS recipe_name, (SELECT shipped_at FROM shipments s WHERE s.id = l.shipment_id) AS shipped_at,
             COALESCE((SELECT SUM(CASE WHEN l.unit_type = 'box' THEN a.boxes ELSE a.bags END)
                         FROM shipment_allocations a WHERE a.line_id = l.id), 0)::int AS allocated
        FROM shipment_lines l LEFT JOIN recipes r ON r.id = l.recipe_id
@@ -96,8 +97,8 @@ async function allocateLine(client, lineId, { batchId = null, userId = null, str
   await lockBatches(client, candidates.rows.map(r => r.batch_id));
 
   const label = `${line.recipe_name} ${line.format}`;
-  const stock = await shippableStock(client, line.recipe_id, line.format, batchId);
-  if (batchId && !stock.length) throw httpError(409, `${label}: the chosen batch is not released or has no stock`);
+  const stock = await shippableStock(client, line.recipe_id, line.format, batchId, line.shipped_at);
+  if (batchId && !stock.length) throw httpError(409, `${label}: the chosen batch is not released, is past its best before date or has no stock`);
   const { plan, shortfall } = strict
     ? { plan: planAllocation(stock, line.unit_type, remaining, label), shortfall: 0 }
     : planAvailable(stock, line.unit_type, remaining);

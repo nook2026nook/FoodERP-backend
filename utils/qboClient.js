@@ -88,9 +88,8 @@ async function connection(db) {
   } catch (e) {
     // A missing or malformed key is a server misconfiguration: keep the tokens.
     if (/TOKEN_ENCRYPTION_KEY/.test(e.message)) throw e;
-    // TOKEN_ENCRYPTION_KEY was rotated: these tokens can never be read again, so forget
-    // them and the panel shows "not connected" and offers Connect.
-    await db.query('DELETE FROM qbo_auth_tokens WHERE realm_id = $1', [row.realm_id]);
+    // A different TOKEN_ENCRYPTION_KEY: show "not connected" and offer Connect (which replaces the
+    // row), but keep the tokens so putting the right key back restores the connection.
     return null;
   }
   return row;
@@ -135,7 +134,10 @@ async function apiGet(db, path, params = {}, retried = false) {
   const base = API_BASE[config.qbo.environment === 'production' ? 'production' : 'sandbox'];
   const url = new URL(`${base}/v3/company/${realmId}${path}`);
   for (const [k, v] of Object.entries({ ...params, minorversion: MINOR_VERSION })) url.searchParams.set(k, v);
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(30000)
+  }).catch(() => { throw qboError(502, 'Could not reach QuickBooks; try again in a few minutes'); });
   const body = await res.json().catch(() => ({}));
   // Access token rejected before its stated expiry: mark it expired and retry once with a refresh.
   if (res.status === 401 && !retried) {

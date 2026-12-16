@@ -39,14 +39,23 @@ function resolveUserAllowedMenus(user) {
   return menus;
 }
 
-function authenticate(req, res, next) {
+async function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Authentication required' });
   }
+  let decoded;
   try {
-    const decoded = jwt.verify(header.slice(7), config.jwtSecret);
-    req.user = decoded;
+    decoded = jwt.verify(header.slice(7), config.jwtSecret);
+  } catch (err) {
+    // 401 for both missing and expired tokens; 403 is reserved for permissions.
+    return res.status(401).json({ error: err.name === 'TokenExpiredError' ? 'Session expired' : 'Invalid token' });
+  }
+  try {
+    // The account is read on every request: disabling or re-roling a user applies at once, not at token expiry.
+    const { rows: [u] } = await req.db.query('SELECT role, allowed_menus, active FROM users WHERE id = $1', [decoded.id]);
+    if (!u || !u.active) return res.status(401).json({ error: 'This account is disabled' });
+    req.user = { ...decoded, role: u.role, allowedMenus: resolveUserAllowedMenus(u) };
     // First login with a temporary password: only the password change is allowed.
     const path = `${req.baseUrl}${req.path}`;
     if (decoded.pwdReset && !['/api/auth/change-password', '/api/auth/me'].includes(path)) {
@@ -54,10 +63,7 @@ function authenticate(req, res, next) {
     }
     return next();
   } catch (err) {
-    // 401 for both missing and expired tokens; 403 is reserved for permissions.
-    return res.status(401).json({
-      error: err.name === 'TokenExpiredError' ? 'Session expired' : 'Invalid token'
-    });
+    return next(err);
   }
 }
 

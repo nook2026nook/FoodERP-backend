@@ -87,6 +87,18 @@ router.post('/', requireEdit('shipping'), async (req, res, next) => {
       const recipes = await client.query('SELECT id, name FROM recipes WHERE id = ANY($1::uuid[])', [d.lines.map(l => l.recipe_id)]);
       const recipeName = Object.fromEntries(recipes.rows.map(r => [r.id, r.name]));
 
+      // The same dispatch saved moments ago = a double click or retry; it would take the stock twice.
+      // One invoice may still have several different dispatches.
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`invoice:${d.invoice_number}`]);
+      const key = (lines) => lines.map((l) => [l.recipe_id, l.format, l.unit_type, Number(l.quantity)].join('|')).sort().join(';');
+      const recent = await client.query(
+        `SELECT json_agg(l) AS lines FROM shipments s JOIN shipment_lines l ON l.shipment_id = s.id
+          WHERE s.invoice_number = $1 AND s.customer_name = $2 AND s.source = 'Manual'
+            AND s.created_at > NOW() - INTERVAL '60 seconds' GROUP BY s.id`, [d.invoice_number, d.customer_name]);
+      if (recent.rows.some((r) => key(r.lines) === key(d.lines))) {
+        throw httpError(409, `Invoice ${d.invoice_number} was just dispatched with the same items. If this is a second dispatch, wait a minute and save again.`);
+      }
+
       const header = await client.query(
         `INSERT INTO shipments (invoice_number, customer_name, shipped_at, source, qbo_sync_status)
          VALUES ($1,$2,COALESCE($3::date, CURRENT_DATE),'Manual','NOT_REQUIRED') RETURNING id`,

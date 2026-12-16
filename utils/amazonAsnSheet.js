@@ -58,7 +58,11 @@ function entryData(zip, name) {
   const start = e.offset + 30 + buf.readUInt16LE(e.offset + 26) + buf.readUInt16LE(e.offset + 28);
   const raw = buf.subarray(start, start + csize);
   if (e.method === 0) return Buffer.from(raw);
-  if (e.method === 8) return zlib.inflateRawSync(raw);
+  if (e.method === 8) {
+    // Capped: a few hundred KB can otherwise inflate to more memory than the server has.
+    try { return zlib.inflateRawSync(raw, { maxOutputLength: 30 * 1024 * 1024 }); }
+    catch { throw httpError(400, `${name} is damaged or too large`); }
+  }
   throw httpError(400, `Unsupported zip compression in ${name}`);
 }
 

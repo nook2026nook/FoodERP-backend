@@ -67,10 +67,9 @@ router.post('/login', loginLimiter, async (req, res, next) => {
     // Same response for unknown user and bad password.
     if (rows.length === 0) return res.status(401).json({ error: 'Invalid email or password' });
     const user = rows[0];
-    if (!user.active) return res.status(403).json({ error: 'This account is disabled' });
-
     const ok = await verifyPassword(user.password_hash, password);
     if (!ok) return res.status(401).json({ error: 'Invalid email or password' });
+    if (!user.active) return res.status(403).json({ error: 'This account is disabled' });
 
     const allowedMenus = resolveUserAllowedMenus(user);
     const token = issueToken(user, allowedMenus);
