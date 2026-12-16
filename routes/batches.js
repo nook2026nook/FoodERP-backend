@@ -353,10 +353,11 @@ router.post('/baking/group', requireEdit('production'), async (req, res, next) =
         }
       }
 
-      // Only an edit of the batch (original_batch_number sent) removes the flavors left out of it. A new
+      // Only an edit of the batch (original_batch_number sent) removes the flavors left out of it, and only
+      // ones the form could have loaded: released, shipped and cancelled flavors are never touched. A new
       // entry under a number already in use adds flavors: it must never delete the ones it doesn't list.
-      for (const batch of d.original_batch_number ? groupRows : []) {
-        if (submittedIds.has(batch.id)) continue;
+      const removable = (b) => Boolean(d.original_batch_number) && BAKING_EDITABLE.includes(b.status) && !submittedIds.has(b.id);
+      for (const batch of groupRows.filter(removable)) {
         const shipped = await client.query(
           'SELECT COUNT(*)::int AS n FROM shipment_allocations WHERE batch_id = $1', [batch.id]
         );
@@ -386,7 +387,7 @@ router.post('/baking/group', requireEdit('production'), async (req, res, next) =
         if (existing) await refundStage(client, existing.id, 'baking');
 
         let batchId = existing?.id;
-        if (!batchId && !d.original_batch_number && groupRows.some((b) => b.recipe_id === run.recipe_id)) {
+        if (!batchId && groupRows.some((b) => b.recipe_id === run.recipe_id && !submittedIds.has(b.id) && !removable(b))) {
           throw httpError(409, `Batch ${d.batch_number} already has ${recipe.name}. To change it, use Edit on that batch.`);
         }
         if (!batchId) {
