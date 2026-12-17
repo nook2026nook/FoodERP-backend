@@ -142,11 +142,12 @@ test('an administrator can set the counted boxes and bags on hand; others cannot
   expect((await set(admin, { boxes: -1, bags: 0 })).status).toBe(400);
 
   // Counted to zero: hidden from shipping's stock list, still listed for Ready to Ship so it can be edited back.
+  // The 312g size was never packed in this batch, so it has no row at all.
   await set(admin, { boxes: 0, bags: 0 });
   const ids = async (query) => (await api().get(`/api/inventory/batches${query}`).set(auth(admin))).body
     .filter((r) => r.batch_id === batch).map((r) => r.format);
   expect(await ids('')).toEqual([]);
-  expect(await ids('?include_empty=true')).toEqual(['575g', '312g']);
+  expect(await ids('?include_empty=true')).toEqual(['575g']);
 });
 
 describe('mapping an invoice line to a batch', () => {
